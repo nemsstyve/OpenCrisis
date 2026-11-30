@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { normalizeShareableIoC, validatedPublicText } = require('/app/dist/services/sharedThreatPolicy.js');
+const { normalizeShareableIoC, validatedPublicText } = require((process.env.OPENCRISIS_TEST_BUILD_DIR ?? new URL('../dist/', import.meta.url).pathname).replace(/\/$/, '') + '/services/sharedThreatPolicy.js');
 
 test('SHA256 normalisé', () => {
   assert.equal(normalizeShareableIoC('HASH_SHA256', 'A'.repeat(64)), 'a'.repeat(64));

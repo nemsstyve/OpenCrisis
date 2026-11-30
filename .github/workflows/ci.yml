@@ -69,7 +69,7 @@ jobs:
         run: npx prisma migrate deploy
 
       - name: Executer les tests backend
-        run: node --test tests/*.test.mjs
+        run: node --import ./tests/register-ts-test-loader.mjs --test --test-concurrency=1 tests/*.test.mjs
 
       - name: Tester MFA et audit multi-tenant sur PostgreSQL
         env:
@@ -82,7 +82,7 @@ jobs:
           TOTP_ENCRYPTION_KEY: 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3'
         run: |
           sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /app/uploads
-          node --test tests/integration/*.integration.mjs
+          node --import ./tests/register-ts-test-loader.mjs --test --test-concurrency=1 tests/integration/*.integration.mjs
 
   frontend:
     name: Frontend - Compilation
@@ -98,11 +98,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: 01-frontend/package-lock.json
+      - name: Installer pnpm
+        run: npm install --global pnpm@10.34.9
 
       - name: Installer les dependances
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Compiler React
-        run: npm run build
+        run: pnpm run build

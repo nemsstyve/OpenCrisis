@@ -101,7 +101,7 @@ test('refus de JSON invalide sur stdin', () => {
   const result = spawnSync(
     process.execPath,
     [
-      '02-backend/scripts/deteris-lab-live-preflight.mjs',
+      new URL('../scripts/deteris-lab-live-preflight.mjs', import.meta.url).pathname,
     ],
     {
       input: '{invalid',
@@ -118,7 +118,7 @@ test('lecture stdin valide sans execution', () => {
   const result = spawnSync(
     process.execPath,
     [
-      '02-backend/scripts/deteris-lab-live-preflight.mjs',
+      new URL('../scripts/deteris-lab-live-preflight.mjs', import.meta.url).pathname,
     ],
     {
       input: JSON.stringify(inventory()),

@@ -447,6 +447,39 @@ test(
         };
       }
 
+
+      async function persistResource(item, event) {
+        if (item.field === 'incidentCreated') {
+          await prisma.incident.create({
+            data: {
+              id: event.id,
+              tenantId,
+              name: event.name,
+              createdById: userId,
+            },
+          });
+        } else if (item.field === 'incidentStatusChanged') {
+          await prisma.incident.update({
+            where: { id: incidentId },
+            data: { name: event.name },
+          });
+        } else {
+          await prisma.document.create({
+            data: {
+              id: event.id,
+              tenantId,
+              incidentId,
+              uploadedById: userId,
+              name: event.name,
+              filePath: '/app/uploads/fixture-' + event.id,
+              mimeType: 'text/plain',
+              sizeBytes: 1,
+              category: 'OTHER',
+            },
+          });
+        }
+      }
+
       function expectedData(item, event) {
         if (item.field === 'documentUploaded') {
           return { id: event.id };
@@ -646,6 +679,9 @@ test(
               item,
               `witness-${label}`,
             );
+
+            await persistResource(item, invalidEvent);
+            await persistResource(item, witness);
 
             const rawInvalid = label === 'json-invalide'
               ? '{"synthetic":'
@@ -883,6 +919,10 @@ test(
           );
 
           if (incidentId) {
+            await tx.document.deleteMany({
+              where: { incidentId, tenantId },
+            });
+
             await tx.incident.deleteMany({
               where: {
                 id: incidentId,
@@ -890,6 +930,10 @@ test(
               },
             });
           }
+
+          await tx.incident.deleteMany({
+            where: { tenantId, createdById: userId },
+          });
 
           if (roleId) {
             await tx.roleAssignment.deleteMany({

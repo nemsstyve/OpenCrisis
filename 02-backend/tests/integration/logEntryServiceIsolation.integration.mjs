@@ -9,7 +9,18 @@ const dist = process.env.OPENCRISIS_TEST_BUILD_DIR;
 const databaseUrl = process.env.DATABASE_URL;
 
 if (
-  dist !== '/app/dist' ||
+  (
+      dist !== '/app/dist' &&
+      !(
+        process.env.GITHUB_ACTIONS === 'true' &&
+        process.env.RUNNER_ENVIRONMENT === 'github-hosted' &&
+        process.env.GITHUB_WORKSPACE &&
+        dist === path.join(
+          process.env.GITHUB_WORKSPACE,
+          '02-backend/dist',
+        )
+      )
+    ) ||
   process.env.NODE_ENV !== 'test' ||
   process.env.OPENCRISIS_INTEGRATION_TEST !== '1' ||
   process.env.OPENCRISIS_HTTP_TEST_ISOLATED !== '1' ||
@@ -329,11 +340,15 @@ test(
           },
         });
 
-        await prisma.incident.deleteMany({
-          where: {
+        await prisma.$transaction(async tx => {
+          const where = {
             id: { in: incidentIds },
             tenantId: { in: tenantIds },
-          },
+          };
+          await tx.eventOutbox.deleteMany({
+            where: { incident: { is: where } },
+          });
+          await tx.incident.deleteMany({ where });
         });
 
         await prisma.user.deleteMany({

@@ -499,7 +499,32 @@ test(
                 createdAt: timestamp,
               };
 
-        const subscribers = await redisCheck.publish(
+
+          if (item.field === 'timelineEventAdded') {
+            await prisma.timelineEvent.create({
+              data: {
+                id,
+                incidentId,
+                type: 'ACTION',
+                title: payload.title,
+                occurredAt: new Date(payload.occurredAt),
+                actorId: userId,
+              },
+            });
+          } else {
+            await prisma.logEntry.create({
+              data: {
+                id,
+                incidentId,
+                cell,
+                content: payload.content,
+                authorId: userId,
+                createdAt: new Date(payload.createdAt),
+              },
+            });
+          }
+
+          const subscribers = await redisCheck.publish(
           item.topic(cell),
           JSON.stringify({
             [item.field]: payload,
@@ -697,7 +722,32 @@ test(
                   createdAt: timestamp,
                 };
 
-          let payload = {
+
+        if (item.field === 'timelineEventAdded') {
+          await prisma.timelineEvent.create({
+            data: {
+              id,
+              incidentId: incidentId,
+              type: 'ACTION',
+              title: event.title,
+              occurredAt: new Date(event.occurredAt),
+              actorId: userId,
+            },
+          });
+        } else {
+          await prisma.logEntry.create({
+            data: {
+              id,
+              incidentId: incidentId,
+              cell,
+              content: event.content,
+              authorId: userId,
+              createdAt: new Date(event.createdAt),
+            },
+          });
+        }
+
+let payload = {
             [item.field]: event,
           };
 
@@ -1083,6 +1133,20 @@ test(
           );
 
           if (incidentId) {
+            await tx.logEntry.deleteMany({
+              where: {
+                incidentId,
+                authorId: userId,
+              },
+            });
+
+            await tx.timelineEvent.deleteMany({
+              where: {
+                incidentId,
+                actorId: userId,
+              },
+            });
+
             await tx.incident.deleteMany({
               where: {
                 id: incidentId,

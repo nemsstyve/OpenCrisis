@@ -1022,6 +1022,10 @@ test(
             },
           });
 
+          await tx.eventOutbox.deleteMany({
+            where: { tenantId },
+          });
+
           await tx.incident.deleteMany({
             where: { tenantId },
           });

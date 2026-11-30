@@ -342,6 +342,32 @@ test(
 
       const incidentId = randomUUID();
 
+      const foreignFixtureUserId = randomUUID();
+
+      await prisma.user.create({
+        data: {
+          id: foreignFixtureUserId,
+          tenantId: foreignTenantId,
+          email: `${foreignFixtureUserId}@integration.invalid`,
+          passwordHash: 'integration-only',
+          firstName: 'CI',
+          lastName: 'Foreign',
+          isActive: true,
+          mustChangePassword: false,
+        },
+      });
+
+
+
+      await prisma.incident.create({
+        data: {
+          id: incidentId,
+          tenantId: tenantId,
+          name: 'Evenement WebSocket autorise A',
+          createdById: userId,
+        },
+      });
+
       await pubsub.publish(TOPICS.INCIDENT_CREATED, {
         incidentCreated: {
           id: incidentId,
@@ -375,17 +401,37 @@ test(
       const foreignIncidentId = randomUUID();
       const secondOwnIncidentId = randomUUID();
 
+
+      await prisma.incident.create({
+        data: {
+          id: foreignIncidentId,
+          tenantId: foreignTenantId,
+          name: 'Evenement prive du tenant B',
+          createdById: foreignFixtureUserId,
+        },
+      });
+
       await pubsub.publish(TOPICS.INCIDENT_CREATED, {
         incidentCreated: {
           id: foreignIncidentId,
           name: 'Evenement prive du tenant B',
           tenantId: foreignTenantId,
-          createdById: userId,
+          createdById: foreignFixtureUserId,
         },
       });
 
       // Publier ensuite un evenement autorise.
       // Si B fuit, il sera recu avant celui de A.
+
+      await prisma.incident.create({
+        data: {
+          id: secondOwnIncidentId,
+          tenantId: tenantId,
+          name: 'Second evenement autorise du tenant A',
+          createdById: userId,
+        },
+      });
+
       await pubsub.publish(TOPICS.INCIDENT_CREATED, {
         incidentCreated: {
           id: secondOwnIncidentId,
@@ -427,6 +473,16 @@ test(
       });
 
       const deniedMfaEventId = randomUUID();
+
+
+      await prisma.incident.create({
+        data: {
+          id: deniedMfaEventId,
+          tenantId: tenantId,
+          name: 'Evenement interdit sans preuve MFA',
+          createdById: userId,
+        },
+      });
 
       await pubsub.publish(TOPICS.INCIDENT_CREATED, {
         incidentCreated: {
@@ -478,6 +534,16 @@ test(
 
       const renewedEventId = randomUUID();
 
+
+      await prisma.incident.create({
+        data: {
+          id: renewedEventId,
+          tenantId: tenantId,
+          name: 'Evenement autorise apres nouveau MFA',
+          createdById: userId,
+        },
+      });
+
       await pubsub.publish(TOPICS.INCIDENT_CREATED, {
         incidentCreated: {
           id: renewedEventId,
@@ -519,6 +585,16 @@ test(
       });
 
       const revokedSessionEventId = randomUUID();
+
+
+      await prisma.incident.create({
+        data: {
+          id: revokedSessionEventId,
+          tenantId: tenantId,
+          name: 'Evenement interdit apres revocation',
+          createdById: userId,
+        },
+      });
 
       await pubsub.publish(TOPICS.INCIDENT_CREATED, {
         incidentCreated: {
@@ -583,7 +659,17 @@ test(
       }
 
       await prisma.totpCredential.deleteMany({ where: { userId } });
-      await prisma.user.deleteMany({ where: { id: userId } });
+      await prisma.incident.deleteMany({
+        where: {
+          tenantId: { in: [tenantId, foreignTenantId] },
+        },
+      });
+
+      await prisma.user.deleteMany({
+        where: {
+          tenantId: { in: [tenantId, foreignTenantId] },
+        },
+      });
       await prisma.tenant.deleteMany({
         where: { id: { in: [tenantId, foreignTenantId] } },
       });

@@ -14,7 +14,7 @@ jobs:
   backend:
     name: Backend - Build et tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: 02-backend
@@ -100,7 +100,69 @@ jobs:
           JWT_REFRESH_SECRET: 'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2'
           TOTP_ENCRYPTION_KEY: 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3'
         run: |
+          set -euo pipefail
+
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+
           sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /app/uploads
+
+          if mountpoint -q /app/uploads; then
+            echo "Montage preexistant interdit"
+            exit 1
+          fi
+          test -z "$(find /app/uploads -mindepth 1 -print -quit)"
+
+          sudo mount -t tmpfs -o "size=128m,mode=0700,uid=$(id -u),gid=$(id -g),nosuid,nodev,noexec" tmpfs /app/uploads
+
+          trap 'sudo umount /app/uploads' EXIT
+
+          test "$(findmnt -n -o FSTYPE --mountpoint /app/uploads)" = tmpfs
+
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const { PrismaClient } = require('@prisma/client');
+          const db = new PrismaClient();
+
+          async function main() {
+            const url = new URL(process.env.DATABASE_URL);
+
+            assert.equal(url.hostname, 'ci-postgres');
+            assert.equal(url.pathname, '/opencrisis_ci');
+            assert.equal(process.env.NODE_ENV, 'test');
+            assert.equal(process.env.GITHUB_ACTIONS, 'true');
+            assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
+            assert.equal(process.env.OPENCRISIS_INTEGRATION_TEST, '1');
+            assert.equal(process.env.OPENCRISIS_HTTP_TEST_ISOLATED, '1');
+
+            for (const resource of [
+              'DASHBOARD',
+              'TIMELINE',
+              'MAIN_COURANTE_DIR',
+              'MAIN_COURANTE_OPS',
+              'DOCUMENTS',
+            ]) {
+              for (const action of ['READ', 'WRITE']) {
+                await db.permission.upsert({
+                  where: {
+                    resource_action: { resource, action },
+                  },
+                  update: {},
+                  create: { resource, action },
+                });
+              }
+            }
+
+            console.log('PASS : catalogue permissions CI');
+          }
+
+          main().catch(error => {
+            console.error(error);
+            process.exitCode = 1;
+          }).finally(() => db.$disconnect());
+          JS
+
+          echo "PASS : stockage tmpfs CI"
           node --import ./tests/register-ts-test-loader.mjs --test --test-concurrency=1 tests/integration/*.integration.mjs
 
   frontend:

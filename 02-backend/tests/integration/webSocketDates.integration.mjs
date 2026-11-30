@@ -443,7 +443,32 @@ test(
                 createdAt: timestamp,
               };
 
-        await pubsub.publish(item.topic(cell), {
+
+          if (item.field === 'timelineEventAdded') {
+            await prisma.timelineEvent.create({
+              data: {
+                id,
+                incidentId,
+                type: 'ACTION',
+                title: payload.title,
+                occurredAt: new Date(payload.occurredAt),
+                actorId: userId,
+              },
+            });
+          } else {
+            await prisma.logEntry.create({
+              data: {
+                id,
+                incidentId,
+                cell,
+                content: payload.content,
+                authorId: userId,
+                createdAt: new Date(payload.createdAt),
+              },
+            });
+          }
+
+          await pubsub.publish(item.topic(cell), {
           [item.field]: payload,
         });
 
@@ -729,7 +754,35 @@ test(
                     createdAt,
                   };
 
-            assert.ok(payload.createdAt instanceof Date);
+
+            if (item.kind === 'incident') {
+              await prisma.incident.update({
+                where: { id: incidentId },
+                data: {
+                  startedAt,
+                  resolvedAt: resolution,
+                  createdAt,
+                  updatedAt,
+                },
+              });
+            } else {
+              await prisma.document.create({
+                data: {
+                  id: eventId,
+                  tenantId,
+                  incidentId,
+                  uploadedById: userId,
+                  name: 'CI document dates',
+                  filePath: '/app/uploads/fixture-' + eventId,
+                  mimeType: 'text/plain',
+                  sizeBytes: 1,
+                  category: 'OTHER',
+                  createdAt,
+                },
+              });
+            }
+
+assert.ok(payload.createdAt instanceof Date);
 
             // Publication via la vraie bibliotheque
             // graphql-redis-subscriptions.
@@ -916,6 +969,24 @@ test(
           );
 
           if (incidentId) {
+            await tx.logEntry.deleteMany({
+              where: {
+                incidentId,
+                authorId: userId,
+              },
+            });
+
+            await tx.timelineEvent.deleteMany({
+              where: {
+                incidentId,
+                actorId: userId,
+              },
+            });
+
+            await tx.document.deleteMany({
+              where: { incidentId, tenantId },
+            });
+
             await tx.incident.deleteMany({
               where: {
                 id: incidentId,

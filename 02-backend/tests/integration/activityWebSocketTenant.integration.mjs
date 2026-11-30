@@ -470,7 +470,32 @@ test(
                 createdAt: timestamp,
               };
 
-        await pubsub.publish(item.topic(cell), {
+
+        if (item.field === 'timelineEventAdded') {
+          await prisma.timelineEvent.create({
+            data: {
+              id,
+              incidentId: incidentId,
+              type: 'ACTION',
+              title: payload.title,
+              occurredAt: new Date(payload.occurredAt),
+              actorId: userId,
+            },
+          });
+        } else {
+          await prisma.logEntry.create({
+            data: {
+              id,
+              incidentId: incidentId,
+              cell,
+              content: payload.content,
+              authorId: userId,
+              createdAt: new Date(payload.createdAt),
+            },
+          });
+        }
+
+await pubsub.publish(item.topic(cell), {
           [item.field]: payload,
         });
 
@@ -718,7 +743,32 @@ test(
                   createdAt: timestamp,
                 };
 
-          await pubsub.publish(
+
+        if (item.field === 'timelineEventAdded') {
+          await prisma.timelineEvent.create({
+            data: {
+              id,
+              incidentId: foreignIncidentId,
+              type: 'ACTION',
+              title: payload.title,
+              occurredAt: new Date(payload.occurredAt),
+              actorId: foreignUserId,
+            },
+          });
+        } else {
+          await prisma.logEntry.create({
+            data: {
+              id,
+              incidentId: foreignIncidentId,
+              cell,
+              content: payload.content,
+              authorId: foreignUserId,
+              createdAt: new Date(payload.createdAt),
+            },
+          });
+        }
+
+await pubsub.publish(
             foreignTopic(item, cell),
             {
               [item.field]: payload,
@@ -989,6 +1039,14 @@ test(
           );
 
           if (incidentId) {
+            await tx.logEntry.deleteMany({
+              where: { incidentId, authorId: userId },
+            });
+
+            await tx.timelineEvent.deleteMany({
+              where: { incidentId, actorId: userId },
+            });
+
             await tx.incident.deleteMany({
               where: {
                 id: incidentId,
@@ -1023,6 +1081,20 @@ test(
 
           await tx.user.deleteMany({
             where: { id: userId, tenantId },
+          });
+
+          await tx.logEntry.deleteMany({
+            where: {
+              incidentId: foreignIncidentId,
+              authorId: foreignUserId,
+            },
+          });
+
+          await tx.timelineEvent.deleteMany({
+            where: {
+              incidentId: foreignIncidentId,
+              actorId: foreignUserId,
+            },
           });
 
           await tx.incident.deleteMany({

@@ -655,11 +655,15 @@ test(
           },
         });
 
-        await prisma.incident.deleteMany({
-          where: {
+        await prisma.$transaction(async tx => {
+          const where = {
             id: { in: [incidentA, incidentB] },
             tenantId: { in: [tenantA, tenantB] },
-          },
+          };
+          await tx.eventOutbox.deleteMany({
+            where: { incident: { is: where } },
+          });
+          await tx.incident.deleteMany({ where });
         });
 
         await prisma.roleAssignment.deleteMany({

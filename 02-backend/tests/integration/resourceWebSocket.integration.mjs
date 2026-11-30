@@ -315,6 +315,24 @@ test(
         );
       }
 
+      for (const item of scenarios) {
+        if (item.field !== 'documentUploaded') continue;
+
+        await prisma.document.create({
+          data: {
+            id: item.eventId,
+            tenantId,
+            incidentId,
+            uploadedById: userId,
+            name: 'CI document fixture',
+            filePath: '/app/uploads/fixture-' + item.eventId,
+            mimeType: 'text/plain',
+            sizeBytes: 1,
+            category: 'OTHER',
+          },
+        });
+      }
+
       async function publishEvent(item) {
         await pubsub.publish(item.topic, {
           [item.field]: {
@@ -450,6 +468,10 @@ test(
       }
 
       if (incidentId) {
+        await prisma.document.deleteMany({
+          where: { incidentId, tenantId },
+        });
+
         await prisma.incident.deleteMany({
           where: { id: incidentId, tenantId },
         });

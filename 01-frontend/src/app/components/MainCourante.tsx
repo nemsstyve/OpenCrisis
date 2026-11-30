@@ -4,7 +4,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { Popover, PopoverTrigger, PopoverContent } from "./ui/popover";
 import { Download, Plus, Clock, Tag, Filter, Loader2, Pencil, Trash2, Check, X } from "lucide-react";
 import { exportPdf } from "../../lib/exportUtils";
-import { useQuery, useMutation } from "@apollo/client";
+import { useQuery, useMutation, useApolloClient } from "@apollo/client";
 import {
   LOG_ENTRIES_QUERY,
   CREATE_LOG_ENTRY_MUTATION,
@@ -208,6 +208,7 @@ function EntryRow({
 
 export default function MainCourante({ cell, permissionResource, title, subtitle }: MainCouranteProps) {
   const { incidentId, incident } = useCurrentIncident();
+  const apollo = useApolloClient();
   const currentUser = useAppStore((s) => s.currentUser);
   const hasPermission = useAppStore((s) => s.hasPermission);
   const canWrite = hasPermission(permissionResource, "WRITE");
@@ -225,7 +226,7 @@ export default function MainCourante({ cell, permissionResource, title, subtitle
     data: entriesData,
     loading: entriesLoading,
     error: entriesError,
-    subscribeToMore,
+    refetch,
   } = useQuery<{ logEntries: GqlLogEntry[] }>(LOG_ENTRIES_QUERY, {
     variables: { incidentId, cell },
     skip: !incidentId,
@@ -234,29 +235,81 @@ export default function MainCourante({ cell, permissionResource, title, subtitle
 
   const { data: tagsData } = useQuery<{ tags: GqlTag[] }>(TAGS_QUERY);
 
+  // SEC-EVT-03 :
+  // Les notifications WSS sont des signaux
+  // d'invalidation, pas des donnees autoritatives.
+  // Une ancienne notification ne doit jamais
+  // ecraser directement une version recente.
+
   useEffect(() => {
     if (!incidentId) return;
-    const unsubAdded = subscribeToMore<{ logEntryAdded: GqlLogEntry }>({
-      document: LOG_ENTRY_ADDED_SUBSCRIPTION,
+
+    let active = true;
+    let refreshing = false;
+    let pending = false;
+
+    async function refreshFromBackend() {
+      if (!active) return;
+
+      pending = true;
+
+      if (refreshing) return;
+
+      refreshing = true;
+
+      try {
+        while (active && pending) {
+          pending = false;
+
+          try {
+            await refetch();
+          } catch {
+            // Le mecanisme periodique existant
+            // retentera la synchronisation.
+          }
+        }
+      } finally {
+        refreshing = false;
+      }
+    }
+
+    const added = apollo.subscribe({
+      query: LOG_ENTRY_ADDED_SUBSCRIPTION,
       variables: { incidentId, cell },
-      updateQuery(prev, { subscriptionData }) {
-        const added = subscriptionData.data?.logEntryAdded;
-        if (!added) return prev;
-        if (prev.logEntries.some((e) => e.id === added.id)) return prev;
-        return { logEntries: [added, ...prev.logEntries] };
+      fetchPolicy: "no-cache",
+    }).subscribe({
+      next: (result) => {
+        if (result.data?.logEntryAdded) {
+          void refreshFromBackend();
+        }
+      },
+      error: () => {
+        // La convergence periodique reste active.
       },
     });
-    const unsubUpdated = subscribeToMore<{ logEntryUpdated: GqlLogEntry }>({
-      document: LOG_ENTRY_UPDATED_SUBSCRIPTION,
+
+    const updated = apollo.subscribe({
+      query: LOG_ENTRY_UPDATED_SUBSCRIPTION,
       variables: { incidentId, cell },
-      updateQuery(prev, { subscriptionData }) {
-        const updated = subscriptionData.data?.logEntryUpdated;
-        if (!updated) return prev;
-        return { logEntries: prev.logEntries.map((e) => (e.id === updated.id ? updated : e)) };
+      fetchPolicy: "no-cache",
+    }).subscribe({
+      next: (result) => {
+        if (result.data?.logEntryUpdated) {
+          void refreshFromBackend();
+        }
+      },
+      error: () => {
+        // La convergence periodique reste active.
       },
     });
-    return () => { unsubAdded(); unsubUpdated(); };
-  }, [incidentId, cell, subscribeToMore]);
+
+    return () => {
+      active = false;
+      pending = false;
+      added.unsubscribe();
+      updated.unsubscribe();
+    };
+  }, [apollo, incidentId, cell, refetch]);
 
   const [createLogEntry] = useMutation<{ createLogEntry: GqlLogEntry }>(CREATE_LOG_ENTRY_MUTATION, {
     update(cache, { data: result }) {

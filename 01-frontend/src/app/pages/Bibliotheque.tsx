@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { FormModal } from "../components/FormModal";
 import { Download, Search, Upload, Trash2, ChevronDown, X, Loader2, Plus, FileText } from "lucide-react";
-import { useQuery, useMutation } from "@apollo/client";
+import { useQuery, useMutation, useApolloClient } from "@apollo/client";
 import {
   DOCUMENTS_QUERY,
   DELETE_DOCUMENT_MUTATION,
@@ -325,6 +325,7 @@ function DocumentTable({
 
 export default function Bibliotheque() {
   const { incidentId } = useCurrentIncident();
+  const apollo = useApolloClient();
   const hasPermission = useAppStore((s) => s.hasPermission);
   const canWrite = hasPermission("BIBLIOTHEQUE", "WRITE") || hasPermission("DOCUMENTS", "WRITE");
 
@@ -354,7 +355,6 @@ export default function Bibliotheque() {
     data: incidentData,
     loading: incidentLoading,
     refetch: refetchIncident,
-    subscribeToMore: subscribeIncident,
   } = useQuery<{ documents: GqlDocument[] }>(DOCUMENTS_QUERY, {
     variables: { incidentId },
     skip: !incidentId,
@@ -362,20 +362,60 @@ export default function Bibliotheque() {
   });
 
   // ── Subscription temps réel (documents incident) ──────────────────────────
+  // SEC-EVT-03 : WSS invalide les donnees.
+  // Le backend reste la source de verite.
   useEffect(() => {
     if (!incidentId) return;
-    const unsub = subscribeIncident<{ documentUploaded: GqlDocument }>({
-      document: DOCUMENT_UPLOADED_SUBSCRIPTION,
+
+    let active = true;
+    let refreshing = false;
+    let pending = false;
+
+    async function refreshFromBackend() {
+      if (!active) return;
+
+      pending = true;
+
+      if (refreshing) return;
+
+      refreshing = true;
+
+      try {
+        while (active && pending) {
+          pending = false;
+
+          try {
+            await refetchIncident();
+          } catch {
+            // La convergence periodique retentera.
+          }
+        }
+      } finally {
+        refreshing = false;
+      }
+    }
+
+    const subscription = apollo.subscribe({
+      query: DOCUMENT_UPLOADED_SUBSCRIPTION,
       variables: { incidentId },
-      updateQuery(prev, { subscriptionData }) {
-        const newDoc = subscriptionData.data?.documentUploaded;
-        if (!newDoc) return prev;
-        if (prev.documents.some((d) => d.id === newDoc.id)) return prev;
-        return { documents: [newDoc, ...prev.documents] };
+      fetchPolicy: "no-cache",
+    }).subscribe({
+      next: (result) => {
+        if (result.data?.documentUploaded) {
+          void refreshFromBackend();
+        }
+      },
+      error: () => {
+        // La convergence periodique reste active.
       },
     });
-    return unsub;
-  }, [incidentId, subscribeIncident]);
+
+    return () => {
+      active = false;
+      pending = false;
+      subscription.unsubscribe();
+    };
+  }, [apollo, incidentId, refetchIncident]);
 
   // ── Mutations ─────────────────────────────────────────────────────────────
   const [deleteDocument] = useMutation<{ deleteDocument: boolean }, { id: string }>(

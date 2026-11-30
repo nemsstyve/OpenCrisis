@@ -1,8 +1,9 @@
+import { validateActivityEvent } from '../middleware/eventTransport';
 import { GraphQLError } from 'graphql';
 import type { Cell } from '@prisma/client';
 import type { GraphQLContext } from '../context';
 import { assertIncidentReadable } from '../middleware/tenant';
-import { requirePermission, hasPermission, requireAuth, authorizedIterator } from '../middleware/rbac';
+import { requirePermission, hasPermission, requireAuth, authorizedTransportIterator, requireTenantSecurity } from '../middleware/rbac';
 import { validate, createLogEntrySchema } from '../utils/validation';
 import { prisma } from '../prisma';
 import { pubsub, TOPICS } from '../pubsub';
@@ -30,7 +31,18 @@ async function readableCells(ctx: GraphQLContext): Promise<Cell[]> {
 }
 
 async function checkCanModifyEntry(ctx: GraphQLContext, entryId: string, userId: string) {
-  const entry = await prisma.logEntry.findFirst({ where: { id: entryId, deletedAt: null } });
+  const { tenantId } = await requireTenantSecurity(ctx);
+
+  const entry = await prisma.logEntry.findFirst({
+    where: {
+      id: entryId,
+      deletedAt: null,
+      incident: {
+        tenantId,
+        deletedAt: null,
+      },
+    },
+  });
   if (!entry) throw new GraphQLError('Entrée introuvable', { extensions: { code: 'NOT_FOUND' } });
   const isAuthor = entry.authorId === userId;
   if (!isAuthor) {
@@ -45,7 +57,10 @@ async function checkCanModifyEntry(ctx: GraphQLContext, entryId: string, userId:
 //  - sans `cell` : ne diffuse QUE les cellules réellement lisibles (readableCells),
 //    ce qui empêche la fuite inter-cellules (un membre Directionnel ne doit pas
 //    recevoir les entrées Opérationnelles en temps réel, et inversement).
-function subscribeLogEntry(topicFn: (incidentId: string, cell: Cell) => string) {
+function subscribeLogEntry(
+  eventKey: 'logEntryAdded' | 'logEntryUpdated',
+  topicFn: (incidentId: string, cell: Cell) => string,
+) {
   return async (
     _: unknown,
     { incidentId, cell }: { incidentId: string; cell?: Cell },
@@ -64,7 +79,7 @@ function subscribeLogEntry(topicFn: (incidentId: string, cell: Cell) => string) 
         );
       }
 
-      return authorizedIterator(
+      return authorizedTransportIterator(
         pubsub.asyncIterator(topicFn(incidentId, cell)),
         async () => (await readableCells(ctx)).includes(cell),
         ctx,
@@ -72,13 +87,18 @@ function subscribeLogEntry(topicFn: (incidentId: string, cell: Cell) => string) 
           incidentId,
           requireAuth(ctx),
         ),
+        event => validateActivityEvent(event, {
+          eventKey,
+          incidentId,
+          cells: [cell],
+        }),
       );
     }
     const cells = await readableCells(ctx);
     if (cells.length === 0) {
       throw new GraphQLError('Permission refusée', { extensions: { code: 'FORBIDDEN' } });
     }
-    return authorizedIterator(
+    return authorizedTransportIterator(
       pubsub.asyncIterator(cells.map((c) => topicFn(incidentId, c))),
       async () => (await readableCells(ctx)).length > 0,
       ctx,
@@ -86,25 +106,16 @@ function subscribeLogEntry(topicFn: (incidentId: string, cell: Cell) => string) 
         incidentId,
         requireAuth(ctx),
       ),
-      async (event) => {
-        // L'abonnement peut rester ouvert pour OPS
-        // meme apres la revocation du droit DIR.
-        // La cellule reelle de chaque message
-        // est alors verifiee avant sa diffusion.
-        const payload = event as {
-          logEntryAdded?: { cell: Cell };
-          logEntryUpdated?: { cell: Cell };
-        };
+      async event => {
+        const currentCells = await readableCells(ctx);
 
-        const eventCell =
-          payload.logEntryAdded?.cell ??
-          payload.logEntryUpdated?.cell;
-
-        if (!eventCell) return false;
-
-        return (await readableCells(ctx)).includes(
-          eventCell,
-        );
+        return validateActivityEvent(event, {
+          eventKey,
+          incidentId,
+          cells: cells.filter(
+            subscribedCell => currentCells.includes(subscribedCell),
+          ),
+        });
       },
     );
   };
@@ -118,7 +129,24 @@ export const logEntryResolvers = {
       ctx: GraphQLContext,
     ) => {
       await assertIncidentReadable(incidentId, requireAuth(ctx));
-      // Cellule explicite : vérifier la permission sur cette seule cellule.
+      // SHARED est lisible avec READ sur DIR ou OPS.
+      // Les gardes obligatoires restent applicables.
+      if (cell === 'SHARED') {
+        await requireTenantSecurity(ctx);
+
+        const permittedCells = await readableCells(ctx);
+
+        if (!permittedCells.includes('SHARED')) {
+          throw new GraphQLError(
+            'Permission refusée',
+            { extensions: { code: 'FORBIDDEN' } },
+          );
+        }
+
+        return getLogEntries(incidentId, ['SHARED']);
+      }
+
+      // DIR et OPS conservent leurs permissions propres.
       if (cell) {
         await requirePermission(ctx, cellToResource(cell), 'READ');
         return getLogEntries(incidentId, [cell]);
@@ -188,8 +216,8 @@ export const logEntryResolvers = {
   },
 
   Subscription: {
-    logEntryAdded: { subscribe: subscribeLogEntry(TOPICS.LOG_ENTRY_ADDED) },
-    logEntryUpdated: { subscribe: subscribeLogEntry(TOPICS.LOG_ENTRY_UPDATED) },
+    logEntryAdded: { subscribe: subscribeLogEntry('logEntryAdded', TOPICS.LOG_ENTRY_ADDED) },
+    logEntryUpdated: { subscribe: subscribeLogEntry('logEntryUpdated', TOPICS.LOG_ENTRY_UPDATED) },
   },
 
   LogEntry: {

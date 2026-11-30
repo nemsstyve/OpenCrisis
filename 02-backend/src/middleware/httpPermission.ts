@@ -3,8 +3,49 @@ import type { PermissionResource, PermissionAction } from '@prisma/client';
 import { prisma } from '../prisma';
 import { USER_INCLUDE } from '../services/auth';
 import { requireTenantId } from './tenant';
+import { isSessionMfaSatisfied } from './mfaPolicy';
 
-export type AuthRequest = Request & { userId: string };
+export type AuthRequest = Request & { userId: string; sessionId: string };
+
+export async function httpTenantMfaReady(
+  tenantId: string,
+  userId: string,
+  sessionId: string | null | undefined,
+): Promise<boolean> {
+  const tenant = await prisma.tenant.findUnique({
+    where: { id: tenantId },
+    select: { mfaRequired: true },
+  });
+
+  if (tenant?.mfaRequired === false) return true;
+  if (tenant?.mfaRequired !== true) return false;
+
+  if (!sessionId) return false;
+
+  const [credential, session] = await Promise.all([
+    prisma.totpCredential.findUnique({
+      where: { userId },
+      select: { enabledAt: true },
+    }),
+    prisma.authSession.findFirst({
+      where: {
+        id: sessionId,
+        userId,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      select: { mfaVerifiedAt: true },
+    }),
+  ]);
+
+  if (!session) return false;
+
+  return isSessionMfaSatisfied(
+    tenant.mfaRequired,
+    credential?.enabledAt,
+    session.mfaVerifiedAt,
+  );
+}
 
 export async function requireHttpPermission(
   req: AuthRequest,
@@ -44,6 +85,13 @@ export async function requireHttpPermission(
     return false;
   }
 
+  if (!(await httpTenantMfaReady(tenantId, req.userId, req.sessionId))) {
+    res.status(403).json({
+      error: 'Authentification multifacteur requise',
+    });
+    return false;
+  }
+
   const allowed = user.roleAssignments.some(ra =>
     (
       ra.role.isSystem
@@ -77,7 +125,7 @@ export async function passwordChangeRequired(userId: string): Promise<boolean> {
   return user?.mustChangePassword ?? false;
 }
 
-export async function getUserReadableResources(userId: string): Promise<Set<PermissionResource>> {
+export async function getUserReadableResources(userId: string, sessionId?: string | null): Promise<Set<PermissionResource>> {
   const user = await prisma.user.findFirst({
     where: { id: userId, deletedAt: null, isActive: true },
     include: USER_INCLUDE,
@@ -101,6 +149,10 @@ export async function getUserReadableResources(userId: string): Promise<Set<Perm
     });
   } catch {
     // Echec ferme : entreprise absente ou inactive.
+    return resources;
+  }
+
+  if (!(await httpTenantMfaReady(tenantId, userId, sessionId))) {
     return resources;
   }
 

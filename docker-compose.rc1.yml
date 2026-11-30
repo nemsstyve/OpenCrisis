@@ -1,0 +1,161 @@
+# OpenCrisis RC1 - candidat de deploiement.
+# Ne pas lancer avant qualification du Compose,
+# provisionnement des secrets et autorisation.
+
+services:
+
+  postgres:
+    image: postgres:17-alpine
+    pull_policy: never
+    restart: unless-stopped
+    env_file:
+      - ${OPENCRISIS_POSTGRES_ENV:?Fichier postgres.env requis}
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/tls/cert.pem
+      - -c
+      - ssl_key_file=/tls/key.pem
+      - -c
+      - hba_file=/tls/pg_hba.conf
+      - -c
+      - ssl_min_protocol_version=TLSv1.2
+      - -c
+      - shared_buffers=64MB
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ${OPENCRISIS_POSTGRES_TLS:?TLS PostgreSQL requis}:/tls:ro
+    networks:
+      - internal
+    mem_limit: 512m
+    cpus: 1.0
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:8.4-alpine
+    pull_policy: never
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --port
+      - "0"
+      - --tls-port
+      - "6379"
+      - --tls-cert-file
+      - /tls/cert.pem
+      - --tls-key-file
+      - /tls/key.pem
+      - --tls-ca-cert-file
+      - /tls/ca.crt
+      - --tls-auth-clients
+      - "no"
+      - --tls-protocols
+      - TLSv1.2 TLSv1.3
+      - --aclfile
+      - /tls/users.acl
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+    volumes:
+      - ${OPENCRISIS_REDIS_TLS:?TLS Redis et ACL requis}:/tls:ro
+    networks:
+      - internal
+    mem_limit: 192m
+    cpus: 1.0
+
+  backend:
+    image: opencrisis-backend:vm130final-b-rc1
+    pull_policy: never
+    restart: unless-stopped
+    env_file:
+      - ${OPENCRISIS_BACKEND_ENV:?Fichier backend.env requis}
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      NODE_EXTRA_CA_CERTS: /tls/ca.crt
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - uploads_data:/app/uploads
+      - ${OPENCRISIS_CLIENT_CA:?Autorite de certification requise}:/tls:ro
+    networks:
+      - internal
+    mem_limit: 1024m
+    cpus: 1.0
+    pids_limit: 256
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -qO- http://127.0.0.1:4000/ready || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  frontend:
+    image: opencrisis-frontend:vm130final-b-rc1
+    pull_policy: never
+    restart: unless-stopped
+    user: "101:101"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    entrypoint:
+      - nginx
+    command:
+      - -g
+      - daemon off;
+    networks:
+      - internal
+    mem_limit: 128m
+    cpus: 1.0
+
+  nginx:
+    image: nginx:1.31.1-alpine
+    pull_policy: never
+    restart: unless-stopped
+    volumes:
+      - ./03-nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${OPENCRISIS_PROXY_TLS:?TLS reverse proxy requis}:/etc/nginx/certs:ro
+    ports:
+      - "${OPENCRISIS_BIND_IP:?Adresse de publication requise}:80:80"
+      - "${OPENCRISIS_BIND_IP:?Adresse de publication requise}:443:443"
+    networks:
+      - internal
+      - ingress
+    mem_limit: 128m
+    cpus: 1.0
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+
+networks:
+  internal:
+    internal: true
+  ingress:
+
+volumes:
+  postgres_data:
+  uploads_data:

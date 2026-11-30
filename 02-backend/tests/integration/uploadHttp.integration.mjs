@@ -432,6 +432,265 @@ test(
         'Le fichier refuse doit etre supprime'
       );
 
+      // MFA obligatoire : l'upload doit etre refuse avant le scanner.
+      console.log('TEST : MFA HTTP obligatoire sur le tenant A');
+
+      const documentsBeforeMfa = await prisma.document.count({
+        where: { tenantId: tenantAId },
+      });
+      const filesBeforeMfa = await temporaryFiles();
+
+      await prisma.tenant.update({
+        where: { id: tenantAId },
+        data: { mfaRequired: true },
+      });
+
+      try {
+        response = await upload(baseUrl, allowed.token);
+
+        assert.equal(
+          response.status,
+          403,
+          'MFA obligatoire : refus HTTP 403 attendu'
+        );
+
+        const mfaError = await response.json();
+
+        assert.equal(
+          mfaError.error,
+          'Authentification multifacteur requise'
+        );
+
+        assert.equal(
+          await prisma.document.count({
+            where: { tenantId: tenantAId },
+          }),
+          documentsBeforeMfa
+        );
+
+        assert.deepEqual(
+          await temporaryFiles(),
+          filesBeforeMfa
+        );
+
+        // MFA_SESSION_PROOF_UPLOAD_NEGATIVE
+        // TOTP actif mais session JWT sans preuve MFA.
+        const payload = jwt.decode(allowed.token);
+
+        assert.ok(
+          payload && typeof payload.sessionId === 'string',
+          'Session JWT introuvable'
+        );
+
+        const session = await prisma.authSession.findUniqueOrThrow({
+          where: { id: payload.sessionId },
+        });
+
+        assert.equal(
+          session.userId,
+          allowed.user.id,
+          'Session rattachee au mauvais utilisateur'
+        );
+
+        assert.equal(
+          session.mfaVerifiedAt,
+          null,
+          'La session doit etre sans preuve MFA'
+        );
+
+        await prisma.totpCredential.create({
+          data: {
+            userId: allowed.user.id,
+            enabledAt: new Date(Date.now() - 60000),
+          },
+        });
+
+        try {
+          console.log(
+            'TEST : upload TOTP actif sans preuve MFA de session'
+          );
+
+          response = await upload(baseUrl, allowed.token);
+
+          assert.equal(
+            response.status,
+            403,
+            'Upload sans preuve MFA : HTTP 403 attendu'
+          );
+
+          const sessionMfaError = await response.json();
+
+          assert.equal(
+            sessionMfaError.error,
+            'Authentification multifacteur requise'
+          );
+
+          assert.equal(
+            await prisma.document.count({
+              where: { tenantId: tenantAId },
+            }),
+            documentsBeforeMfa,
+            'Aucun document ne doit etre cree'
+          );
+
+          assert.deepEqual(
+            await temporaryFiles(),
+            filesBeforeMfa,
+            'Aucun fichier temporaire abandonne'
+          );
+
+          console.log(
+            'PASS : upload sans preuve MFA refuse sans effet de bord'
+          );
+
+          // MFA_SESSION_PROOF_UPLOAD_POSITIVE
+          // Preuve valide en base, avec le meme JWT.
+          const credential =
+            await prisma.totpCredential.findUniqueOrThrow({
+              where: { userId: allowed.user.id },
+              select: { enabledAt: true },
+            });
+
+          assert.ok(credential.enabledAt);
+
+          const verifiedAt = new Date();
+
+          assert.ok(
+            verifiedAt.getTime() >=
+              credential.enabledAt.getTime()
+          );
+
+          await prisma.authSession.update({
+            where: { id: session.id },
+            data: { mfaVerifiedAt: verifiedAt },
+          });
+
+          let positiveScanner = null;
+          let positiveDocId = null;
+          let positiveFilePath = null;
+
+          try {
+            // Le premier scanner est volontairement arrete
+            // par le test HTTP 503 precedent.
+            positiveScanner = await startScanner();
+
+            process.env.CLAMAV_PORT =
+              String(positiveScanner.port);
+
+            console.log(
+              'TEST : upload avec preuve MFA et scanner actif'
+            );
+
+            response = await upload(baseUrl, allowed.token);
+
+            assert.equal(
+              response.status,
+              201,
+              'Upload MFA valide : HTTP 201 attendu'
+            );
+
+            const positiveDocument = await response.json();
+
+            positiveDocId = positiveDocument.id;
+
+            assert.equal(
+              positiveDocument.tenantId,
+              tenantAId
+            );
+
+            const stored =
+              await prisma.document.findUniqueOrThrow({
+                where: { id: positiveDocId },
+              });
+
+            assert.equal(stored.tenantId, tenantAId);
+
+            positiveFilePath = path.join(
+              UPLOADS,
+              stored.filePath
+            );
+
+            assert.ok(
+              stored.filePath.startsWith('global/'),
+              'Chemin de document inattendu'
+            );
+
+            assert.equal(
+              await fs.readFile(positiveFilePath, 'utf8'),
+              'contenu de test HTTP'
+            );
+
+            assert.equal(
+              await prisma.document.count({
+                where: { tenantId: tenantAId },
+              }),
+              documentsBeforeMfa + 1
+            );
+
+            assert.deepEqual(
+              await temporaryFiles(),
+              filesBeforeMfa,
+              'Aucun fichier temporaire apres HTTP 201'
+            );
+
+            console.log(
+              'PASS : upload MFA valide HTTP 201 et fichier controle'
+            );
+          } finally {
+            // Restaurer la preuve, arreter le scanner
+            // et supprimer le document de test positif.
+            await prisma.authSession.update({
+              where: { id: session.id },
+              data: { mfaVerifiedAt: null },
+            });
+
+            if (positiveScanner?.server.listening) {
+              await closeServer(positiveScanner.server);
+            }
+
+            if (positiveDocId) {
+              await prisma.document.deleteMany({
+                where: {
+                  id: positiveDocId,
+                  tenantId: tenantAId,
+                },
+              });
+            }
+
+            if (positiveFilePath) {
+              await fs.rm(positiveFilePath, {
+                force: true,
+              });
+            }
+          }
+
+          assert.equal(
+            await prisma.document.count({
+              where: { tenantId: tenantAId },
+            }),
+            documentsBeforeMfa,
+            'Nombre de documents restaure'
+          );
+
+          assert.deepEqual(
+            await temporaryFiles(),
+            filesBeforeMfa,
+            'Aucun fichier temporaire residuel'
+          );
+        } finally {
+          await prisma.totpCredential.deleteMany({
+            where: { userId: allowed.user.id },
+          });
+        }
+      } finally {
+        await prisma.tenant.update({
+          where: { id: tenantAId },
+          data: { mfaRequired: false },
+        });
+      }
+
+      console.log('PASS : MFA HTTP 403 et aucune creation de document');
+
       console.log(
         'PASS : HTTP 401/403/422/503/201, ' +
         'tenant B refuse, aucun fichier temporaire abandonne'

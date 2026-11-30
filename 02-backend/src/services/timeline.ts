@@ -2,7 +2,7 @@ import { GraphQLError } from 'graphql';
 import type { TimelineEventType } from '@prisma/client';
 import { prisma } from '../prisma';
 import { logAudit } from '../middleware/audit';
-import { pubsub, TOPICS } from '../pubsub';
+import { enqueueEvent, enqueueActivityEvent } from '../events/enqueue';
 import { assertIncidentWritable } from './incident';
 
 const TIMELINE_INCLUDE = {
@@ -49,7 +49,14 @@ export async function createTimelineEvent(
   ipAddress?: string | null,
 ) {
   await assertIncidentWritable(incidentId, userId); // N5 — refuser l'écriture sur un incident supprimé/clôturé
-  const createOp = prisma.timelineEvent.create({
+  const event = await prisma.$transaction(async tx => {
+    if (input.isFirstDetection) {
+      await tx.timelineEvent.updateMany({
+        where: { incidentId, isFirstDetection: true },
+        data: { isFirstDetection: false },
+      });
+    }
+    const row = await tx.timelineEvent.create({
     data: {
       incidentId,
       type: input.type,
@@ -65,22 +72,14 @@ export async function createTimelineEvent(
     },
     include: TIMELINE_INCLUDE,
   });
-  // Un seul événement "première détection" par incident (point de départ du
-  // décompte légal 72h) — bascule atomique pour éviter qu'une interruption
-  // entre les deux requêtes ne laisse 0 ou 2 événements marqués.
-  const event = input.isFirstDetection
-    ? (
-        await prisma.$transaction([
-          prisma.timelineEvent.updateMany({
-            where: { incidentId, isFirstDetection: true },
-            data: { isFirstDetection: false },
-          }),
-          createOp,
-        ])
-      )[1]
-    : await createOp;
+    await enqueueActivityEvent(tx, userId, {
+      incidentId,
+      resourceId: row.id,
+      eventType: 'TIMELINE_EVENT_ADDED',
+    });
+    return row;
+  });
   logAudit({ userId, action: 'CREATE', resource: 'TIMELINE', resourceId: event.id, incidentId, ipAddress });
-  pubsub.publish(TOPICS.TIMELINE_EVENT_ADDED(incidentId), { timelineEventAdded: event });
   return event;
 }
 
@@ -134,8 +133,37 @@ export async function updateTimelineEvent(
 
 export async function deleteTimelineEvent(id: string, userId: string, ipAddress?: string | null) {
   const event = await getEvent(id);
+  await assertIncidentWritable(event.incidentId, userId);
   // Soft delete : conserver la trace forensique de l'événement (Q7)
-  await prisma.timelineEvent.update({ where: { id }, data: { deletedAt: new Date() } });
+  const result = await prisma.timelineEvent.updateMany({
+    where: {
+      id,
+      incidentId: event.incidentId,
+      deletedAt: null,
+      incident: {
+        deletedAt: null,
+        tenant: {
+          isActive: true,
+          users: {
+            some: {
+              id: userId,
+              isActive: true,
+              deletedAt: null,
+              mustChangePassword: false,
+            },
+          },
+        },
+      },
+    },
+    data: { deletedAt: new Date() },
+  });
+
+  if (result.count !== 1) {
+    throw new GraphQLError(
+      'Evenement introuvable',
+      { extensions: { code: 'NOT_FOUND' } },
+    );
+  }
   logAudit({ userId, action: 'DELETE', resource: 'TIMELINE', resourceId: id, incidentId: event.incidentId, ipAddress });
   return true;
 }

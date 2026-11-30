@@ -5,7 +5,7 @@ import ExcelJS from 'exceljs';
 import type { Cell } from '@prisma/client';
 import { prisma } from '../prisma';
 import { verifyActiveAccessToken, extractBearerToken } from '../middleware/auth';
-import { getUserReadableResources, passwordChangeRequired, type AuthRequest } from '../middleware/httpPermission';
+import { getUserReadableResources, passwordChangeRequired, httpTenantMfaReady, type AuthRequest } from '../middleware/httpPermission';
 import { logAudit } from '../middleware/audit';
 import { requireTenantId } from '../middleware/tenant';
 
@@ -22,13 +22,14 @@ async function requireAuth(
   const payload = token ? await verifyActiveAccessToken(token) : null;
   if (!payload) { res.status(401).json({ error: 'Non authentifié' }); return; }
   (req as AuthRequest).userId = payload.userId;
+  (req as AuthRequest).sessionId = payload.sessionId;
   next();
 }
 
 // ─── Helper : cellules accessibles en lecture ─────────────────────────────────
 
-async function getAccessibleCells(userId: string): Promise<Cell[]> {
-  const resources = await getUserReadableResources(userId);
+async function getAccessibleCells(userId: string, sessionId: string): Promise<Cell[]> {
+  const resources = await getUserReadableResources(userId, sessionId);
   const cells: Cell[] = [];
   if (resources.has('MAIN_COURANTE_DIR')) cells.push('DIRECTIONAL');
   if (resources.has('MAIN_COURANTE_OPS')) cells.push('OPERATIONAL');
@@ -67,6 +68,7 @@ router.get('/:incidentId/pdf', requireAuth, async (req, res) => {
   try {
     const { incidentId } = req.params;
     const userId = (req as AuthRequest).userId;
+    const sessionId = (req as AuthRequest).sessionId;
 
     // Entreprise issue exclusivement de l'utilisateur authentifie.
     const tenantId = await requireTenantId({
@@ -82,7 +84,14 @@ router.get('/:incidentId/pdf', requireAuth, async (req, res) => {
       return;
     }
 
-    const accessibleCells = await getAccessibleCells(userId);
+    if (!(await httpTenantMfaReady(tenantId, userId, sessionId))) {
+      res.status(403).json({
+        error: 'Authentification multifacteur requise',
+      });
+      return;
+    }
+
+    const accessibleCells = await getAccessibleCells(userId, sessionId);
     if (accessibleCells.length === 0) {
       res.status(403).json({ error: 'Permission refusée' });
       return;
@@ -205,6 +214,7 @@ router.get('/:incidentId/xlsx', requireAuth, async (req, res) => {
   try {
     const { incidentId } = req.params;
     const userId = (req as AuthRequest).userId;
+    const sessionId = (req as AuthRequest).sessionId;
 
     // Entreprise issue exclusivement de l'utilisateur authentifie.
     const tenantId = await requireTenantId({
@@ -220,14 +230,21 @@ router.get('/:incidentId/xlsx', requireAuth, async (req, res) => {
       return;
     }
 
-    const accessibleCells = await getAccessibleCells(userId);
+    if (!(await httpTenantMfaReady(tenantId, userId, sessionId))) {
+      res.status(403).json({
+        error: 'Authentification multifacteur requise',
+      });
+      return;
+    }
+
+    const accessibleCells = await getAccessibleCells(userId, sessionId);
     if (accessibleCells.length === 0) {
       res.status(403).json({ error: 'Permission refusée' });
       return;
     }
 
     // N2 — la timeline n'est exportée que si l'utilisateur dispose de TIMELINE:READ
-    const canReadTimeline = (await getUserReadableResources(userId)).has('TIMELINE');
+    const canReadTimeline = (await getUserReadableResources(userId, sessionId)).has('TIMELINE');
 
     const [incident, entries, timelineEvents] = await Promise.all([
       prisma.incident.findFirst({

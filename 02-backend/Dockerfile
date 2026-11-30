@@ -6,7 +6,9 @@ WORKDIR /app
 RUN apk add --no-cache openssl
 
 COPY package*.json ./
-RUN npm install
+COPY scripts/apply-ioredis-2099.cjs ./scripts/
+RUN npm ci
+RUN node scripts/apply-ioredis-2099.cjs --check
 
 COPY tsconfig.json ./
 COPY src/ ./src/
@@ -27,7 +29,9 @@ RUN apk add --no-cache openssl
 
 # Dépendances de production uniquement
 COPY package*.json ./
-RUN npm install --omit=dev
+COPY scripts/apply-ioredis-2099.cjs ./scripts/
+RUN npm ci --omit=dev
+RUN node scripts/apply-ioredis-2099.cjs --check
 
 # Client Prisma généré
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
@@ -42,7 +46,12 @@ COPY tsconfig.json ./
 
 # Répertoire des fichiers uploadés + exécution en utilisateur non privilégié
 # (l'utilisateur "node" est fourni par l'image officielle)
-RUN mkdir -p /app/uploads && chown -R node:node /app
+# Code et migrations non modifiables par le service.
+RUN find /app/prisma -type d -exec chmod 0755 {} + \
+    && find /app/prisma -type f -exec chmod 0644 {} + \
+    && mkdir -p /app/uploads \
+    && chown node:node /app/uploads \
+    && chmod 0750 /app/uploads
 USER node
 
 EXPOSE 4000

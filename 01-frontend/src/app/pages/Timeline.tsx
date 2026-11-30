@@ -11,7 +11,7 @@ import {
   ArrowUp, ArrowDown, Search, Copy, Link, Unlink,
 } from "lucide-react";
 import { exportXlsx } from "../../lib/exportUtils";
-import { useQuery, useMutation, useLazyQuery } from "@apollo/client";
+import { useQuery, useMutation, useLazyQuery, useApolloClient } from "@apollo/client";
 import {
   TIMELINE_EVENTS_QUERY,
   CREATE_TIMELINE_EVENT_MUTATION,
@@ -493,6 +493,7 @@ function CopyCell({ value, className }: { value: string; className?: string }) {
 
 export default function Timeline() {
   const { incidentId, incident } = useCurrentIncident();
+  const apollo = useApolloClient();
   const hasPermission = useAppStore((s) => s.hasPermission);
   const canWrite = hasPermission("TIMELINE", "WRITE");
   const [exporting, setExporting] = useState(false);
@@ -531,7 +532,7 @@ export default function Timeline() {
     data,
     loading,
     error: queryError,
-    subscribeToMore,
+    refetch,
   } = useQuery<{ timelineEvents: GqlTimelineEvent[] }>(TIMELINE_EVENTS_QUERY, {
     variables: { incidentId },
     skip: !incidentId,
@@ -539,20 +540,60 @@ export default function Timeline() {
   });
 
   // ── Subscription temps réel ───────────────────────────────────────────────
+  // SEC-EVT-03 : WSS invalide les donnees.
+  // Le backend reste la source de verite.
   useEffect(() => {
     if (!incidentId) return;
-    const unsub = subscribeToMore<{ timelineEventAdded: GqlTimelineEvent }>({
-      document: TIMELINE_EVENT_ADDED_SUBSCRIPTION,
+
+    let active = true;
+    let refreshing = false;
+    let pending = false;
+
+    async function refreshFromBackend() {
+      if (!active) return;
+
+      pending = true;
+
+      if (refreshing) return;
+
+      refreshing = true;
+
+      try {
+        while (active && pending) {
+          pending = false;
+
+          try {
+            await refetch();
+          } catch {
+            // La convergence periodique retentera.
+          }
+        }
+      } finally {
+        refreshing = false;
+      }
+    }
+
+    const subscription = apollo.subscribe({
+      query: TIMELINE_EVENT_ADDED_SUBSCRIPTION,
       variables: { incidentId },
-      updateQuery(prev, { subscriptionData }) {
-        const newEvent = subscriptionData.data?.timelineEventAdded;
-        if (!newEvent) return prev;
-        if (prev.timelineEvents.some((e) => e.id === newEvent.id)) return prev;
-        return { timelineEvents: [newEvent, ...prev.timelineEvents] };
+      fetchPolicy: "no-cache",
+    }).subscribe({
+      next: (result) => {
+        if (result.data?.timelineEventAdded) {
+          void refreshFromBackend();
+        }
+      },
+      error: () => {
+        // La convergence periodique reste active.
       },
     });
-    return unsub;
-  }, [incidentId, subscribeToMore]);
+
+    return () => {
+      active = false;
+      pending = false;
+      subscription.unsubscribe();
+    };
+  }, [apollo, incidentId, refetch]);
 
   // ── Mutations ─────────────────────────────────────────────────────────────
   const [createTimelineEvent] = useMutation<{ createTimelineEvent: GqlTimelineEvent }>(

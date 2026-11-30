@@ -3,7 +3,7 @@ import type { IncidentStatus, Severity } from '@prisma/client';
 import { prisma } from '../prisma';
 import { requireTenantId } from '../middleware/tenant';
 import { logAudit } from '../middleware/audit';
-import { pubsub, TOPICS } from '../pubsub';
+import { enqueueEvent, enqueueActivityEvent } from '../events/enqueue';
 import {
   planIncidentLifecycle,
   IncidentLifecycleError,
@@ -73,7 +73,8 @@ export async function createIncident(
   tenantId: string,
   ipAddress?: string | null,
 ) {
-  const incident = await prisma.incident.create({
+  const incident = await prisma.$transaction(async tx => {
+    const row = await tx.incident.create({
     data: {
       name: input.name,
       description: input.description,
@@ -81,9 +82,16 @@ export async function createIncident(
       createdById,
       tenantId,
     },
+    });
+    await enqueueEvent(tx, {
+      tenantId,
+      incidentId: row.id,
+      resourceId: row.id,
+      eventType: 'INCIDENT_CREATED',
+    });
+    return row;
   });
   logAudit({ userId: createdById, action: 'CREATE', resource: 'INCIDENT', resourceId: incident.id, ipAddress });
-  pubsub.publish(TOPICS.INCIDENT_CREATED, { incidentCreated: incident });
   return incident;
 }
 
@@ -108,8 +116,14 @@ export async function updateIncident(
     throw error;
   }
 
-  const incident = await prisma.incident.update({
-    where: { id, tenantId, deletedAt: null },
+  const incident = await prisma.$transaction(async tx => {
+    const row = await tx.incident.update({
+    where: {
+      id,
+      tenantId,
+      deletedAt: null,
+      updatedAt: existing.updatedAt,
+    },
     data: {
       ...(input.name != null && { name: input.name }),
       ...(input.description !== undefined && { description: input.description }),
@@ -119,13 +133,20 @@ export async function updateIncident(
       }),
       ...(input.severity != null && { severity: input.severity }),
     },
+    });
+    if (input.status != null && row.status !== existing.status) {
+      await enqueueEvent(tx, {
+        tenantId,
+        incidentId: row.id,
+        resourceId: row.id,
+        eventType: 'INCIDENT_STATUS_CHANGED',
+      });
+    }
+    return row;
   });
 
   logAudit({ userId, action: 'UPDATE', resource: 'INCIDENT', resourceId: id, ipAddress });
 
-  if (input.status != null && input.status !== existing.status) {
-    pubsub.publish(TOPICS.INCIDENT_STATUS_CHANGED(id), { incidentStatusChanged: incident });
-  }
 
   return incident;
 }

@@ -1,0 +1,1 @@
+ALTER TABLE "Tenant" ADD COLUMN "mfaRequired" BOOLEAN NOT NULL DEFAULT false;

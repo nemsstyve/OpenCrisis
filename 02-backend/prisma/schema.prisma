@@ -13,6 +13,7 @@ datasource db {
 // --- ISOLATION MULTI-TENANT ---
 
 model Tenant {
+  mfaRequired Boolean @default(false)
   incidentIngestionMode IncidentIngestionMode @default(MANUAL)
   automaticCreationApproved Boolean @default(false)
   incidentProposals IncidentProposal[]
@@ -35,6 +36,8 @@ model Tenant {
   auditLogs AuditLog[]
   tags      Tag[]
   contacts  Contact[]
+
+  eventOutbox EventOutbox[]
 }
 
 model User {
@@ -131,6 +134,7 @@ model AuthSession {
   createdAt DateTime  @default(now())
   expiresAt DateTime
   revokedAt DateTime?
+  mfaVerifiedAt DateTime?
 
   user          User           @relation(fields: [userId], references: [id], onDelete: Restrict)
   refreshTokens RefreshToken[]
@@ -222,6 +226,9 @@ model Incident {
   @@index([deletedAt])
   @@index([createdById])
   @@index([tenantId])
+
+  eventOutbox EventOutbox[]
+  @@unique([id, tenantId])
 }
 
 // ─── MAIN COURANTE ────────────────────────────────────────────────────────────
@@ -617,4 +624,68 @@ model WazuhCorrelationRecord {
 
   @@unique([tenantId, sourceId, externalEventId])
   @@index([tenantId, correlatedAt])
+}
+
+// Prototype SEC-EVT-02.
+// Aucun payload metier arbitraire stocke.
+
+enum OutboxEventType {
+  INCIDENT_CREATED
+  INCIDENT_STATUS_CHANGED
+  TIMELINE_EVENT_ADDED
+  LOG_ENTRY_ADDED
+  LOG_ENTRY_UPDATED
+  DOCUMENT_UPLOADED
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  PUBLISHED
+  FAILED
+}
+
+enum OutboxErrorCode {
+  TRANSPORT_UNAVAILABLE
+  PUBLICATION_FAILED
+  RESOURCE_UNAVAILABLE
+  RESOURCE_SCOPE_INVALID
+  INVALID_EVENT
+  INTERNAL_ERROR
+}
+
+model EventOutbox {
+  id            String          @id @default(uuid())
+
+  tenantId      String
+  incidentId    String
+  resourceId    String
+
+  eventType     OutboxEventType
+  cell          Cell?
+  schemaVersion Int             @default(1)
+
+  status        OutboxStatus    @default(PENDING)
+  attempts      Int             @default(0)
+
+  availableAt   DateTime        @default(now())
+
+  leaseToken    String?
+  leaseUntil    DateTime?
+
+  lastErrorCode OutboxErrorCode?
+
+  createdAt     DateTime        @default(now())
+  publishedAt   DateTime?
+  updatedAt     DateTime        @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  incident Incident @relation(fields: [incidentId, tenantId], references: [id, tenantId], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([status, availableAt, createdAt])
+  @@index([status, leaseUntil])
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, incidentId, createdAt])
+  @@index([tenantId, eventType, resourceId])
 }

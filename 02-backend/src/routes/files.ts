@@ -82,6 +82,7 @@ async function requireAuth(
     return;
   }
   (req as AuthRequest).userId = payload.userId;
+  (req as AuthRequest).sessionId = payload.sessionId;
   next();
 }
 

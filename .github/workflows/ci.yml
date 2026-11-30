@@ -71,12 +71,31 @@ jobs:
       - name: Executer les tests backend
         run: node --import ./tests/register-ts-test-loader.mjs --test --test-concurrency=1 tests/*.test.mjs
 
+      - name: Configurer le laboratoire CI isole
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test "$GITHUB_ACTIONS" = "true"
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+
+          printf '127.0.0.1 ci-postgres ci-redis\n' | sudo tee -a /etc/hosts >/dev/null
+
+          for HOST in ci-postgres ci-redis; do
+            ADDRESS="$(getent ahostsv4 "$HOST" | awk 'NR == 1 {print $1}')"
+            test "$ADDRESS" = "127.0.0.1"
+            echo "PASS : $HOST -> $ADDRESS"
+          done
+
+          node -e "const net = require('node:net'); for (const [host,port] of [['ci-postgres',5432],['ci-redis',6379]]) { const s = net.connect(port,host); s.setTimeout(5000); s.on('connect',()=>{console.log('PASS : '+host+':'+port);s.end()}); s.on('error',()=>{process.exitCode=1}); s.on('timeout',()=>{process.exitCode=1;s.destroy()}); }"
+
       - name: Tester MFA et audit multi-tenant sur PostgreSQL
         env:
+          DATABASE_URL: postgresql://ci:ci@ci-postgres:5432/opencrisis_ci?schema=public
           NODE_ENV: test
           OPENCRISIS_INTEGRATION_TEST: '1'
           OPENCRISIS_HTTP_TEST_ISOLATED: '1'
-          REDIS_URL: redis://localhost:6379
+          REDIS_URL: redis://ci-redis:6379
           JWT_SECRET: 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1'
           JWT_REFRESH_SECRET: 'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2'
           TOTP_ENCRYPTION_KEY: 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3'

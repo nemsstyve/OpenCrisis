@@ -3,7 +3,7 @@ import type { DocumentCategory } from '@prisma/client';
 import { prisma } from '../prisma';
 import { removeVerifiedUpload } from './fileStorageSafety';
 import { logAudit } from '../middleware/audit';
-import { pubsub, TOPICS } from '../pubsub';
+import { enqueueEvent, enqueueActivityEvent } from '../events/enqueue';
 import { assertIncidentWritable, getIncident } from './incident';
 import { requireTenantId } from '../middleware/tenant';
 
@@ -111,9 +111,20 @@ export async function createDocument(params: {
     }
   }
 
-  const doc = await prisma.document.create({
+  const doc = await prisma.$transaction(async tx => {
+    const row = await tx.document.create({
     data: params,
     include: DOCUMENT_INCLUDE,
+    });
+    if (row.incidentId) {
+      await enqueueEvent(tx, {
+        tenantId: params.tenantId,
+        incidentId: row.incidentId,
+        resourceId: row.id,
+        eventType: 'DOCUMENT_UPLOADED',
+      });
+    }
+    return row;
   });
 
   // Le document est deja cree en base.
@@ -135,26 +146,6 @@ export async function createDocument(params: {
     );
   }
 
-  if (params.incidentId) {
-    try {
-      void Promise.resolve(
-        pubsub.publish(
-          TOPICS.DOCUMENT_UPLOADED(params.incidentId),
-          { documentUploaded: doc },
-        ),
-      ).catch(error => {
-        console.error(
-          '[document] notification post-creation echouee',
-          error,
-        );
-      });
-    } catch (error) {
-      console.error(
-        '[document] notification post-creation echouee',
-        error,
-      );
-    }
-  }
 
   return doc;
 }

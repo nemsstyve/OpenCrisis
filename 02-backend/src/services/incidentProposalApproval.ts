@@ -1,3 +1,4 @@
+import { enqueueEvent } from '../events/enqueue';
 import type { PrismaClient } from '@prisma/client';
 import { assertProposalDecisionPermission } from './incidentProposalAuthorization';
 
@@ -113,6 +114,13 @@ export async function approveIncidentProposal(
           status: 'ACTIVE',
         },
         select: { id: true },
+      });
+
+      await enqueueEvent(tx, {
+        tenantId: request.tenantId,
+        incidentId: incident.id,
+        resourceId: incident.id,
+        eventType: 'INCIDENT_CREATED',
       });
 
       const converted = await tx.incidentProposal.updateMany({

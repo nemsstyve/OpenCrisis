@@ -12,6 +12,8 @@ const envSchema = z.object({
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   REDIS_URL: z.string().url().optional(),
+  REDIS_PUBLISHER_URL: z.string().url().optional(),
+  REDIS_SUBSCRIBER_URL: z.string().url().optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

@@ -1,9 +1,10 @@
+import { validateResourceEvent } from '../middleware/eventTransport';
 import type { DocumentCategory } from '@prisma/client';
 import type { GraphQLContext } from '../context';
-import { requireTenantId } from '../middleware/tenant';
+import { requireTenantId, assertIncidentReadable } from '../middleware/tenant';
 import { getIncident } from '../services/incident';
 import { tenantEventFilter } from '../middleware/tenantEventFilter';
-import { requirePermission, requireAuth, hasPermission, authorizedIterator } from '../middleware/rbac';
+import { requirePermission, requireAuth, hasPermission, authorizedTransportIterator } from '../middleware/rbac';
 import { pubsub, TOPICS } from '../pubsub';
 import { getDocuments, getDocument, deleteDocument } from '../services/document';
 
@@ -42,14 +43,23 @@ export const documentResolvers = {
         await getIncident(incidentId, tenantId);
 
         return tenantEventFilter(
-          authorizedIterator(
+          authorizedTransportIterator(
             pubsub.asyncIterator(TOPICS.DOCUMENT_UPLOADED(incidentId)),
             () => hasPermission(ctx, 'DOCUMENTS', 'READ'),
             ctx,
+            () => assertIncidentReadable(
+              incidentId,
+              requireAuth(ctx),
+            ),
+            event => validateResourceEvent(event, {
+              eventKey: 'documentUploaded',
+              tenantId,
+              incidentId,
+            }),
           ),
           tenantId,
           () => requireTenantId(ctx),
-          (event) => event?.documentUploaded?.tenantId,
+          (event) => (event.documentUploaded as { tenantId?: string } | undefined)?.tenantId,
         );
       },
     },
@@ -57,6 +67,6 @@ export const documentResolvers = {
 
   Document: {
     uploadedBy: (parent: { uploadedBy: unknown }) => parent.uploadedBy,
-    createdAt: (parent: { createdAt: Date }) => parent.createdAt.toISOString(),
+    createdAt: (parent: { createdAt: Date | string }) => new Date(parent.createdAt).toISOString(),
   },
 };

@@ -2,7 +2,7 @@ import { GraphQLError } from 'graphql';
 import type { Cell } from '@prisma/client';
 import { prisma } from '../prisma';
 import { logAudit } from '../middleware/audit';
-import { pubsub, TOPICS } from '../pubsub';
+import { enqueueEvent, enqueueActivityEvent } from '../events/enqueue';
 import { assertIncidentWritable } from './incident';
 import { requireTenantId } from '../middleware/tenant';
 
@@ -41,12 +41,20 @@ export async function createLogEntry(
   ipAddress?: string | null,
 ) {
   await assertIncidentWritable(incidentId, authorId); // N5 — refuser l'écriture sur un incident supprimé/clôturé
-  const entry = await prisma.logEntry.create({
+  const entry = await prisma.$transaction(async tx => {
+    const row = await tx.logEntry.create({
     data: { incidentId, cell, content, authorId },
     include: LOG_ENTRY_INCLUDE,
+    });
+    await enqueueActivityEvent(tx, authorId, {
+      incidentId: row.incidentId,
+      resourceId: row.id,
+      eventType: 'LOG_ENTRY_ADDED',
+      cell: row.cell,
+    });
+    return row;
   });
   logAudit({ userId: authorId, action: 'CREATE', resource: 'MAIN_COURANTE', resourceId: entry.id, incidentId, ipAddress });
-  pubsub.publish(TOPICS.LOG_ENTRY_ADDED(incidentId, cell), { logEntryAdded: entry });
   return entry;
 }
 
@@ -59,19 +67,66 @@ export async function editLogEntry(
   const existing = await prisma.logEntry.findFirst({ where: { id, deletedAt: null }, select: { incidentId: true } });
   if (!existing) throw new GraphQLError('Entrée introuvable', { extensions: { code: 'NOT_FOUND' } });
   await assertIncidentWritable(existing.incidentId, editedById); // F1 — refuser l'édition sur un incident clôturé
-  const entry = await prisma.logEntry.update({
+  const entry = await prisma.$transaction(async tx => {
+    const row = await tx.logEntry.update({
     where: { id },
     data: { content, isEdited: true, editedAt: new Date(), editedById },
     include: LOG_ENTRY_INCLUDE,
+    });
+    await enqueueActivityEvent(tx, editedById, {
+      incidentId: row.incidentId,
+      resourceId: row.id,
+      eventType: 'LOG_ENTRY_UPDATED',
+      cell: row.cell,
+    });
+    return row;
   });
   logAudit({ userId: editedById, action: 'UPDATE', resource: 'MAIN_COURANTE', resourceId: id, incidentId: entry.incidentId, ipAddress });
-  pubsub.publish(TOPICS.LOG_ENTRY_UPDATED(entry.incidentId, entry.cell), { logEntryUpdated: entry });
   return entry;
 }
 
 export async function deleteLogEntry(id: string, userId: string, ipAddress?: string | null) {
-  const entry = await getEntry(id);
-  await prisma.logEntry.update({ where: { id }, data: { deletedAt: new Date() } });
+  const tenantId = await requireTenantId({
+    userId,
+    req: null,
+    res: null,
+  });
+
+  const entry = await prisma.logEntry.findFirst({
+    where: {
+      id,
+      deletedAt: null,
+      incident: {
+        tenantId,
+        deletedAt: null,
+      },
+    },
+    select: { id: true, incidentId: true },
+  });
+
+  if (!entry) {
+    throw new GraphQLError('Entrée introuvable', {
+      extensions: { code: 'NOT_FOUND' },
+    });
+  }
+
+  const updated = await prisma.logEntry.updateMany({
+    where: {
+      id: entry.id,
+      deletedAt: null,
+      incident: {
+        tenantId,
+        deletedAt: null,
+      },
+    },
+    data: { deletedAt: new Date() },
+  });
+
+  if (updated.count !== 1) {
+    throw new GraphQLError('Entrée introuvable', {
+      extensions: { code: 'NOT_FOUND' },
+    });
+  }
   logAudit({ userId, action: 'DELETE', resource: 'MAIN_COURANTE', resourceId: id, incidentId: entry.incidentId, ipAddress });
   return true;
 }

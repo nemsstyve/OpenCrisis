@@ -15,6 +15,14 @@ import { typeDefs } from './schema';
 import { resolvers } from './resolvers';
 import { prisma } from './prisma';
 import { pubsub } from './pubsub';
+import { startOutboxWorker } from './events/worker';
+import {
+  awaitRedisStartup,
+  probeRedisReadiness,
+} from './utils/redisReadiness';
+import {
+  createPostgresReadiness,
+} from './utils/postgresReadiness';
 import { verifyActiveAccessToken, extractBearerToken } from './middleware/auth';
 import filesRouter from './routes/files';
 import exportRouter from './routes/export';
@@ -29,7 +37,48 @@ const IS_PROD = env.NODE_ENV === 'production';
 const PORT = env.PORT;
 const CORS_ORIGIN = env.CORS_ORIGIN;
 
+const redisClients = {
+  publisher: pubsub.getPublisher(),
+  subscriber: pubsub.getSubscriber(),
+};
+
+// Requete SQL constante, sans interpolation
+// de donnees utilisateur et sans modification SQL.
+const postgresReadiness = createPostgresReadiness(
+  async () => prisma.$queryRaw`SELECT 1::int AS ready`,
+);
+
+let redisProbeInFlight: Promise<void> | undefined;
+let shuttingDown = false;
+
+function checkRedisReadiness(): Promise<void> {
+  if (!redisProbeInFlight) {
+    redisProbeInFlight = probeRedisReadiness(
+      redisClients,
+    ).finally(() => {
+      redisProbeInFlight = undefined;
+    });
+  }
+
+  return redisProbeInFlight;
+}
+
+function disconnectRedis(): void {
+  redisClients.publisher.disconnect();
+  redisClients.subscriber.disconnect();
+}
+
 async function main() {
+  // Les deux moteurs sont obligatoires.
+  // Les controles s'executent en parallele.
+  await Promise.all([
+    awaitRedisStartup(redisClients),
+    postgresReadiness.awaitStartup(),
+  ]);
+
+  console.log('[startup] Transport Redis disponible');
+  console.log('[startup] PostgreSQL disponible');
+
   const app = express();
   const httpServer = createServer(app);
 
@@ -64,6 +113,42 @@ async function main() {
 
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok', service: 'opencrisis-backend', timestamp: new Date().toISOString() });
+  });
+
+  // Disponibilite des deux dependances techniques.
+  // Ne constitue pas un audit du schema metier.
+  app.get('/ready', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (shuttingDown) {
+      res.status(503).json({
+        status: 'unavailable',
+      });
+      return;
+    }
+
+    try {
+      await Promise.all([
+        checkRedisReadiness(),
+        postgresReadiness.probe(),
+      ]);
+
+      if (shuttingDown) {
+        res.status(503).json({
+          status: 'unavailable',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        status: 'ready',
+        scope: 'redis+postgresql',
+      });
+    } catch {
+      res.status(503).json({
+        status: 'unavailable',
+      });
+    }
   });
 
   app.use('/files', filesRouter);
@@ -154,11 +239,33 @@ async function main() {
     }),
   );
 
-  httpServer.listen(PORT, () => {
-    console.log(`[backend] HTTP  → http://localhost:${PORT}/api/graphql`);
-    console.log(`[backend] WS    → ws://localhost:${PORT}/api/graphql`);
-    console.log(`[backend] Health → http://localhost:${PORT}/health`);
+  // Recontroler les dependances juste avant
+  // l'ouverture effective du port HTTP.
+  await Promise.all([
+    checkRedisReadiness(),
+    postgresReadiness.probe(),
+  ]);
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error) => {
+      httpServer.removeListener('listening', onListening);
+      reject(error);
+    };
+
+    const onListening = () => {
+      httpServer.removeListener('error', onError);
+      resolve();
+    };
+
+    httpServer.once('error', onError);
+    httpServer.once('listening', onListening);
+    httpServer.listen(PORT);
   });
+
+  console.log(`[backend] HTTP  → http://localhost:${PORT}/api/graphql`);
+  console.log(`[backend] WS    → ws://localhost:${PORT}/api/graphql`);
+  console.log(`[backend] Health → http://localhost:${PORT}/health`);
+  console.log(`[backend] Ready → http://localhost:${PORT}/ready`);
 
   // N8 — purge périodique des refresh tokens expirés (au démarrage puis toutes les heures)
   const purgeExpiredTokens = () => {
@@ -170,16 +277,63 @@ async function main() {
   const purgeTimer = setInterval(purgeExpiredTokens, 60 * 60 * 1000);
   purgeTimer.unref();
 
+  const outboxWorker = startOutboxWorker();
+
   // Cleanup on shutdown
   const shutdown = async () => {
+    if (shuttingDown) {
+      return;
+    }
+
+    shuttingDown = true;
     clearInterval(purgeTimer);
-    await server.stop();
-    await prisma.$disconnect();
-    await pubsub.close();
-    process.exit(0);
+
+    const forcedExit = setTimeout(() => {
+      disconnectRedis();
+      console.error('[shutdown] Delai maximal depasse');
+      process.exit(1);
+    }, 10000);
+
+    let failed = false;
+
+    try {
+      try {
+        await outboxWorker.stop();
+        await server.stop();
+      } catch {
+        failed = true;
+      }
+
+      const results = await Promise.allSettled([
+        prisma.$disconnect(),
+        pubsub.close(),
+      ]);
+
+      if (results.some(result => result.status === 'rejected')) {
+        failed = true;
+      }
+    } finally {
+      clearTimeout(forcedExit);
+      disconnectRedis();
+    }
+
+    if (failed) {
+      console.error('[shutdown] Fermeture incomplete');
+    }
+
+    process.exit(failed ? 1 : 0);
   };
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
 }
 
-main().catch(console.error);
+main().catch(() => {
+  shuttingDown = true;
+  disconnectRedis();
+
+  // Ne pas journaliser un objet d'erreur susceptible
+  // de contenir une URL ou un identifiant technique.
+  console.error('[startup] Demarrage du backend refuse');
+
+  process.exit(1);
+});

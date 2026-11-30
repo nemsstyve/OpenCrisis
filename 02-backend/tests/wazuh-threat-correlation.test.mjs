@@ -3,8 +3,8 @@ import test from 'node:test';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 // L'image builder comprend le JS compile mais aucune connexion DB autorisee.
-const { prisma } = require('/app/dist/prisma.js');
-const { correlateTrustedWazuhAlert } = require('/app/dist/services/wazuhThreatCorrelation.js');
+const { prisma } = require((process.env.OPENCRISIS_TEST_BUILD_DIR ?? new URL('../dist/', import.meta.url).pathname).replace(/\/$/, '') + '/prisma.js');
+const { correlateTrustedWazuhAlert } = require((process.env.OPENCRISIS_TEST_BUILD_DIR ?? new URL('../dist/', import.meta.url).pathname).replace(/\/$/, '') + '/services/wazuhThreatCorrelation.js');
 const source = { tenantId: 'a', sourceId: 'trusted-source-a' };
 const HASH = 'A'.repeat(64);
 const threat = { id:'threat-1', indicatorType:'HASH_SHA256', indicatorValue:HASH.toLowerCase(), mitigation:'Isoler et examiner le poste' };

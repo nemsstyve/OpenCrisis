@@ -1,7 +1,8 @@
+import { validateResourceEvent } from '../middleware/eventTransport';
 import type { GraphQLContext } from '../context';
-import { requireTenantId } from '../middleware/tenant';
+import { requireTenantId, assertIncidentReadable } from '../middleware/tenant';
 import { tenantEventFilter } from '../middleware/tenantEventFilter';
-import { requirePermission, requireAuth, hasPermission, authorizedIterator } from '../middleware/rbac';
+import { requirePermission, requireAuth, hasPermission, authorizedTransportIterator } from '../middleware/rbac';
 import { validate, createIncidentSchema, updateIncidentSchema } from '../utils/validation';
 import { pubsub, TOPICS } from '../pubsub';
 import {
@@ -79,14 +80,19 @@ export const incidentResolvers = {
         const tenantId = await requireTenantId(ctx);
 
         return tenantEventFilter(
-          authorizedIterator(
+          authorizedTransportIterator(
             pubsub.asyncIterator(TOPICS.INCIDENT_CREATED),
             () => hasPermission(ctx, 'DASHBOARD', 'READ'),
             ctx,
+              undefined,
+              event => validateResourceEvent(event, {
+                eventKey: 'incidentCreated',
+                tenantId,
+              }),
           ),
           tenantId,
           () => requireTenantId(ctx),
-          (event) => event?.incidentCreated?.tenantId,
+          (event) => (event.incidentCreated as { tenantId?: string } | undefined)?.tenantId,
         );
       },
     },
@@ -104,16 +110,25 @@ export const incidentResolvers = {
         await getIncident(incidentId, tenantId);
 
         return tenantEventFilter(
-          authorizedIterator(
+          authorizedTransportIterator(
             pubsub.asyncIterator(
               TOPICS.INCIDENT_STATUS_CHANGED(incidentId),
             ),
             () => hasPermission(ctx, 'DASHBOARD', 'READ'),
             ctx,
+            () => assertIncidentReadable(
+              incidentId,
+              requireAuth(ctx),
+            ),
+            event => validateResourceEvent(event, {
+              eventKey: 'incidentStatusChanged',
+              tenantId,
+              incidentId,
+            }),
           ),
           tenantId,
           () => requireTenantId(ctx),
-          (event) => event?.incidentStatusChanged?.tenantId,
+          (event) => (event.incidentStatusChanged as { tenantId?: string } | undefined)?.tenantId,
         );
       },
     },
@@ -124,9 +139,9 @@ export const incidentResolvers = {
     // qu'en repli (payloads de mutation/abonnement non inclus).
     createdBy: (parent: { createdById: string; createdBy?: unknown }) =>
       parent.createdBy ?? prisma.user.findUnique({ where: { id: parent.createdById } }),
-    startedAt: (parent: { startedAt: Date }) => parent.startedAt.toISOString(),
-    resolvedAt: (parent: { resolvedAt: Date | null }) => parent.resolvedAt?.toISOString() ?? null,
-    createdAt: (parent: { createdAt: Date }) => parent.createdAt.toISOString(),
-    updatedAt: (parent: { updatedAt: Date }) => parent.updatedAt.toISOString(),
+    startedAt: (parent: { startedAt: Date | string }) => new Date(parent.startedAt).toISOString(),
+    resolvedAt: (parent: { resolvedAt: Date | string | null }) => parent.resolvedAt == null ? null : new Date(parent.resolvedAt).toISOString(),
+    createdAt: (parent: { createdAt: Date | string }) => new Date(parent.createdAt).toISOString(),
+    updatedAt: (parent: { updatedAt: Date | string }) => new Date(parent.updatedAt).toISOString(),
   },
 };

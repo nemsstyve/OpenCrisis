@@ -1,6 +1,7 @@
+import { validateActivityEvent } from '../middleware/eventTransport';
 import type { GraphQLContext } from '../context';
 import { assertIncidentReadable } from '../middleware/tenant';
-import { requirePermission, requireAuth, hasPermission, authorizedIterator } from '../middleware/rbac';
+import { requirePermission, requireAuth, hasPermission, authorizedTransportIterator } from '../middleware/rbac';
 import { validate, createTimelineEventSchema, updateTimelineEventSchema } from '../utils/validation';
 import { pubsub, TOPICS } from '../pubsub';
 import {
@@ -58,7 +59,7 @@ export const timelineResolvers = {
       subscribe: async (_: unknown, { incidentId }: { incidentId: string }, ctx: GraphQLContext) => {
         await requirePermission(ctx, 'TIMELINE', 'READ');
         await assertIncidentReadable(incidentId, requireAuth(ctx));
-        return authorizedIterator(
+        return authorizedTransportIterator(
           pubsub.asyncIterator(TOPICS.TIMELINE_EVENT_ADDED(incidentId)),
           () => hasPermission(ctx, 'TIMELINE', 'READ'),
           ctx,
@@ -66,6 +67,10 @@ export const timelineResolvers = {
             incidentId,
             requireAuth(ctx),
           ),
+          event => validateActivityEvent(event, {
+            eventKey: 'timelineEventAdded',
+            incidentId,
+          }),
         );
       },
     },

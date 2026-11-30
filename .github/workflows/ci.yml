@@ -14,7 +14,7 @@ jobs:
   backend:
     name: Backend - Build et tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: 02-backend
@@ -69,20 +69,101 @@ jobs:
         run: npx prisma migrate deploy
 
       - name: Executer les tests backend
-        run: node --test tests/*.test.mjs
+        run: node --import ./tests/register-ts-test-loader.mjs --test --test-concurrency=1 tests/*.test.mjs
+
+      - name: Configurer le laboratoire CI isole
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test "$GITHUB_ACTIONS" = "true"
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+
+          printf '127.0.0.1 ci-postgres ci-redis\n' | sudo tee -a /etc/hosts >/dev/null
+
+          for HOST in ci-postgres ci-redis; do
+            ADDRESS="$(getent ahostsv4 "$HOST" | awk 'NR == 1 {print $1}')"
+            test "$ADDRESS" = "127.0.0.1"
+            echo "PASS : $HOST -> $ADDRESS"
+          done
+
+          node -e "const net = require('node:net'); for (const [host,port] of [['ci-postgres',5432],['ci-redis',6379]]) { const s = net.connect(port,host); s.setTimeout(5000); s.on('connect',()=>{console.log('PASS : '+host+':'+port);s.end()}); s.on('error',()=>{process.exitCode=1}); s.on('timeout',()=>{process.exitCode=1;s.destroy()}); }"
 
       - name: Tester MFA et audit multi-tenant sur PostgreSQL
         env:
+          DATABASE_URL: postgresql://ci:ci@ci-postgres:5432/opencrisis_ci?schema=public
           NODE_ENV: test
           OPENCRISIS_INTEGRATION_TEST: '1'
           OPENCRISIS_HTTP_TEST_ISOLATED: '1'
-          REDIS_URL: redis://localhost:6379
+          REDIS_URL: redis://ci-redis:6379
           JWT_SECRET: 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1'
           JWT_REFRESH_SECRET: 'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2'
           TOTP_ENCRYPTION_KEY: 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3'
         run: |
+          set -euo pipefail
+
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+
           sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /app/uploads
-          node --test tests/integration/*.integration.mjs
+
+          if mountpoint -q /app/uploads; then
+            echo "Montage preexistant interdit"
+            exit 1
+          fi
+          test -z "$(find /app/uploads -mindepth 1 -print -quit)"
+
+          sudo mount -t tmpfs -o "size=128m,mode=0700,uid=$(id -u),gid=$(id -g),nosuid,nodev,noexec" tmpfs /app/uploads
+
+          trap 'sudo umount /app/uploads' EXIT
+
+          test "$(findmnt -n -o FSTYPE --mountpoint /app/uploads)" = tmpfs
+
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const { PrismaClient } = require('@prisma/client');
+          const db = new PrismaClient();
+
+          async function main() {
+            const url = new URL(process.env.DATABASE_URL);
+
+            assert.equal(url.hostname, 'ci-postgres');
+            assert.equal(url.pathname, '/opencrisis_ci');
+            assert.equal(process.env.NODE_ENV, 'test');
+            assert.equal(process.env.GITHUB_ACTIONS, 'true');
+            assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
+            assert.equal(process.env.OPENCRISIS_INTEGRATION_TEST, '1');
+            assert.equal(process.env.OPENCRISIS_HTTP_TEST_ISOLATED, '1');
+
+            for (const resource of [
+              'DASHBOARD',
+              'TIMELINE',
+              'MAIN_COURANTE_DIR',
+              'MAIN_COURANTE_OPS',
+              'DOCUMENTS',
+            ]) {
+              for (const action of ['READ', 'WRITE']) {
+                await db.permission.upsert({
+                  where: {
+                    resource_action: { resource, action },
+                  },
+                  update: {},
+                  create: { resource, action },
+                });
+              }
+            }
+
+            console.log('PASS : catalogue permissions CI');
+          }
+
+          main().catch(error => {
+            console.error(error);
+            process.exitCode = 1;
+          }).finally(() => db.$disconnect());
+          JS
+
+          echo "PASS : stockage tmpfs CI"
+          node --import ./tests/register-ts-test-loader.mjs --test --test-concurrency=1 tests/integration/*.integration.mjs
 
   frontend:
     name: Frontend - Compilation
@@ -98,11 +179,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: 01-frontend/package-lock.json
+      - name: Installer pnpm
+        run: npm install --global pnpm@10.34.9
 
       - name: Installer les dependances
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Compiler React
-        run: npm run build
+        run: pnpm run build

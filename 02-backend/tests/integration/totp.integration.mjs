@@ -96,6 +96,16 @@ test(
 
       assert.ok(initialLogin.accessToken);
 
+      // Connexion initiale sans second facteur : aucune preuve MFA.
+      const initialSession = await prisma.authSession.findFirstOrThrow({
+        where: { userId: id, revokedAt: null },
+      });
+      assert.equal(
+        initialSession.mfaVerifiedAt,
+        null,
+        'Une connexion sans TOTP ne doit pas obtenir de preuve MFA'
+      );
+
       // L'audit est asynchrone : attendre sa persistance
       // au lieu de seulement verifier l'absence d'erreur.
       let loginAudit = null;
@@ -196,6 +206,17 @@ test(
         ),
       );
 
+      // 4 bis. Le JWT emis avant activation doit etre revoque.
+      const { verifyActiveAccessToken } = require(
+        path.join(dist, 'middleware/auth.js')
+      );
+
+      assert.equal(
+        await verifyActiveAccessToken(initialLogin.accessToken),
+        null,
+        'Ancien JWT encore valide apres activation TOTP'
+      );
+
       // 5. Le mot de passe seul doit etre refuse.
       const noTotpResponse = response();
 
@@ -247,6 +268,28 @@ test(
       );
 
       assert.ok(recovered.accessToken);
+
+      // Un code de recuperation valide atteste le MFA
+      // sur la session nouvellement creee.
+      const recoveredPayload =
+        await verifyActiveAccessToken(recovered.accessToken);
+
+      assert.ok(recoveredPayload?.sessionId);
+
+      const recoveredSession =
+        await prisma.authSession.findUniqueOrThrow({
+          where: { id: recoveredPayload.sessionId },
+        });
+
+      assert.ok(
+        recoveredSession.mfaVerifiedAt instanceof Date,
+        'Preuve MFA absente apres connexion avec code de recuperation'
+      );
+      assert.ok(
+        recoveredSession.mfaVerifiedAt.getTime() >=
+          credential.enabledAt.getTime(),
+        'Preuve MFA anterieure a l activation TOTP'
+      );
       assert.ok(
         recoveredResponse.cookies.get('refreshToken')
       );
@@ -412,6 +455,27 @@ test(
       );
 
       assert.ok(rotated.accessToken);
+
+      // Rotation : meme session et preuve MFA preservee.
+      const rotatedPayload =
+        await verifyActiveAccessToken(rotated.accessToken);
+
+      assert.equal(
+        rotatedPayload?.sessionId,
+        recoveredPayload.sessionId,
+        'La rotation ne doit pas creer une nouvelle session'
+      );
+
+      const rotatedSession =
+        await prisma.authSession.findUniqueOrThrow({
+          where: { id: rotatedPayload.sessionId },
+        });
+
+      assert.equal(
+        rotatedSession.mfaVerifiedAt?.getTime(),
+        recoveredSession.mfaVerifiedAt.getTime(),
+        'La rotation ne doit pas modifier la preuve MFA'
+      );
       assert.notEqual(
         rotatedResponse.cookies.get('refreshToken'),
         newRefreshToken,

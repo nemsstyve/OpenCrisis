@@ -140,6 +140,8 @@ async function issueRefreshTokenForVerifiedLogin(
       where: { userId },
     });
 
+    let mfaVerifiedAt: Date | null = null;
+
     if (credential?.enabledAt) {
       if (!credential.secretCiphertext || !totpCode) {
         throw new GraphQLError(
@@ -192,12 +194,15 @@ async function issueRefreshTokenForVerifiedLogin(
           { extensions: { code: 'UNAUTHENTICATED' } },
         );
       }
+      // Preuve attribuee seulement apres validation MFA.
+      mfaVerifiedAt = new Date();
     }
 
     const session = await tx.authSession.create({
       data: {
         userId,
         expiresAt,
+        mfaVerifiedAt,
       },
     });
 

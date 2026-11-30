@@ -1,12 +1,69 @@
 import { RedisPubSub } from 'graphql-redis-subscriptions';
 import Redis from 'ioredis';
+import { deserializeTransportEvent } from './middleware/eventTransport';
+import { resolveRedisConfig } from './utils/redisConfig';
+import type { RedisOptions } from 'ioredis';
 
-const redisUrl = process.env.REDIS_URL ?? 'redis://localhost:6379';
-const retryStrategy = (times: number) => Math.min(times * 50, 2000);
+// Valider la configuration avant toute creation de client.
+const redisConfig = resolveRedisConfig(process.env);
+
+const retryStrategy = (times: number) =>
+  Math.min(times * 50, 2000);
+
+function connectionOptions(): RedisOptions {
+  return {
+    retryStrategy,
+
+    // Borner les operations et limiter les attentes
+    // lors de la perte du transport evenementiel.
+    connectTimeout: 3000,
+    commandTimeout: 1500,
+    maxRetriesPerRequest: 1,
+
+    // Les identites ACL ne disposent pas de INFO.
+    enableReadyCheck: redisConfig.mode === 'legacy',
+
+    autoResubscribe: true,
+    autoResendUnfulfilledCommands: false,
+
+    // Conserver la verification TLS des certificats.
+    ...(redisConfig.tls
+      ? { tls: { rejectUnauthorized: true } }
+      : {}),
+  };
+}
+
+function createRedisClient(
+  url: string,
+  identity: 'publisher' | 'subscriber',
+): Redis {
+  const client = new Redis(
+    url,
+    connectionOptions(),
+  );
+
+  // Ne jamais journaliser les URL, options de
+  // connexion ou objets d'erreur contenant des secrets.
+  client.on('error', () => {
+    console.error(
+      '[redis] Erreur de connexion : ' + identity,
+    );
+  });
+
+  return client;
+}
 
 export const pubsub = new RedisPubSub({
-  publisher: new Redis(redisUrl, { retryStrategy }),
-  subscriber: new Redis(redisUrl, { retryStrategy }),
+  publisher: createRedisClient(
+    redisConfig.publisherUrl,
+    'publisher',
+  ),
+  subscriber: createRedisClient(
+    redisConfig.subscriberUrl,
+    'subscriber',
+  ),
+  deserializer: (message, context) =>
+    deserializeTransportEvent(message, context),
 });
 
 // ─── Topics ───────────────────────────────────────────────────────────────────

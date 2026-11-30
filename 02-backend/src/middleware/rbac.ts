@@ -1,4 +1,7 @@
+import { isTransportEnvelope } from './eventTransport';
+import { hydrateAuthorizedEvent } from './authoritativeEvent';
 import { GraphQLError } from 'graphql';
+import { cancellableIterator } from './cancellableIterator';
 import type { PermissionResource, PermissionAction } from '@prisma/client';
 import type { GraphQLContext } from '../context';
 import { prisma } from '../prisma';
@@ -6,10 +9,52 @@ import { USER_INCLUDE } from '../services/auth';
 import { logAudit } from './audit';
 import { requireTenantId } from './tenant';
 import { verifyActiveAccessToken } from './auth';
+import { isSessionMfaSatisfied } from './mfaPolicy';
+
+async function tenantMfaReady(
+  tenantId: string,
+  userId: string,
+  sessionId: string | null | undefined,
+): Promise<boolean> {
+  const tenant = await prisma.tenant.findUnique({
+    where: { id: tenantId },
+    select: { mfaRequired: true },
+  });
+
+  if (tenant?.mfaRequired === false) return true;
+  if (tenant?.mfaRequired !== true) return false;
+
+  // Une session non identifiee ne peut pas prouver le MFA.
+  if (!sessionId) return false;
+
+  const [credential, session] = await Promise.all([
+    prisma.totpCredential.findUnique({
+      where: { userId },
+      select: { enabledAt: true },
+    }),
+    prisma.authSession.findFirst({
+      where: {
+        id: sessionId,
+        userId,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      select: { mfaVerifiedAt: true },
+    }),
+  ]);
+
+  if (!session) return false;
+
+  return isSessionMfaSatisfied(
+    tenant.mfaRequired,
+    credential?.enabledAt,
+    session.mfaVerifiedAt,
+  );
+}
 
 /**
- * Exige une session authentifiée et renvoie l'identifiant utilisateur garanti non-null.
- * Remplace les vérifications `if (!ctx.userId)` répétées dans les resolvers.
+ * Exige une session authentifiee et renvoie
+ * l'identifiant utilisateur garanti non-null.
  */
 export function requireAuth(ctx: GraphQLContext): string {
   if (!ctx.userId) {
@@ -44,6 +89,10 @@ export async function hasPermission(
     return false;
   }
 
+  if (!(await tenantMfaReady(tenantId, ctx.userId, ctx.sessionId))) {
+    return false;
+  }
+
   return user.roleAssignments.some(ra =>
     (
       ra.role.isSystem
@@ -56,11 +105,13 @@ export async function hasPermission(
   );
 }
 
-export async function requirePermission(
+/**
+ * Gardes de securite obligatoires, independantes
+ * des permissions metier et du statut d'auteur.
+ */
+export async function requireTenantSecurity(
   ctx: GraphQLContext,
-  resource: PermissionResource,
-  action: PermissionAction,
-): Promise<void> {
+) {
   if (!ctx.userId) {
     throw new GraphQLError('Non authentifié', { extensions: { code: 'UNAUTHENTICATED' } });
   }
@@ -84,6 +135,23 @@ export async function requirePermission(
   }
 
   const tenantId = await requireTenantId(ctx);
+
+  if (!(await tenantMfaReady(tenantId, ctx.userId, ctx.sessionId))) {
+    throw new GraphQLError(
+      'Authentification multifacteur requise',
+      { extensions: { code: 'MFA_REQUIRED' } },
+    );
+  }
+
+  return { user, tenantId };
+}
+
+export async function requirePermission(
+  ctx: GraphQLContext,
+  resource: PermissionResource,
+  action: PermissionAction,
+): Promise<void> {
+  const { user, tenantId } = await requireTenantSecurity(ctx);
 
   const hasPermission = user.roleAssignments.some(ra =>
     (
@@ -117,29 +185,28 @@ export async function requirePermission(
  *
  * Toute revocation ou erreur ferme le flux.
  */
-export async function* authorizedIterator<T>(
+export function authorizedIterator<T>(
   source: AsyncIterator<T>,
   authorize: () => Promise<boolean>,
   ctx: GraphQLContext,
   verifyResource?: () => Promise<void>,
   filterEvent?: (event: T) => Promise<boolean>,
-): AsyncGenerator<T> {
-  try {
-    while (true) {
-      const { value, done } = await source.next();
-
-      if (done) return;
-
-      // Authentification et version de session
+): AsyncIterableIterator<T> {
+  return cancellableIterator(
+    source,
+    async event => {
+      // Authentication et version de session
       // reverifiees avant chaque evenement.
-      if (!ctx.userId || !ctx.accessToken) return;
+      if (!ctx.userId || !ctx.accessToken) {
+        return 'close';
+      }
 
       const payload = await verifyActiveAccessToken(
         ctx.accessToken,
       );
 
       if (!payload || payload.userId !== ctx.userId) {
-        return;
+        return 'close';
       }
 
       try {
@@ -148,24 +215,119 @@ export async function* authorizedIterator<T>(
         }
 
         if (!(await authorize())) {
-          return;
+          return 'close';
         }
 
-        // Un evenement peut devenir interdit alors
-        // que l'utilisateur conserve d'autres droits.
-        // On ignore cet evenement sans fermer
-        // l'abonnement toujours legitime.
-        if (filterEvent && !(await filterEvent(value))) {
-          continue;
+        if (filterEvent && !(await filterEvent(event))) {
+          return 'skip';
         }
+
+        return 'emit';
+
       } catch {
         // Erreur de verification : fermer le flux.
-        return;
+        return 'close';
+      }
+    },
+  );
+}
+
+
+/**
+ * Revalide les autorisations avant le contrat evenementiel.
+ * Seul le payload valide est transmis au consommateur.
+ */
+export function authorizedTransportIterator(
+  source: AsyncIterator<unknown>,
+  authorize: () => Promise<boolean>,
+  ctx: GraphQLContext,
+  verifyResource: (() => Promise<void>) | undefined,
+  validateEvent: (
+    event: unknown,
+  ) => Record<string, unknown> | null |
+    Promise<Record<string, unknown> | null>,
+): AsyncIterableIterator<Record<string, unknown>> {
+  const validatedPayloads = new WeakMap<
+    object,
+    Record<string, unknown>
+  >();
+
+  const authorized = authorizedIterator(
+    source,
+    authorize,
+    ctx,
+    verifyResource,
+    async event => {
+      const payload = await validateEvent(event);
+
+      if (!payload || !isTransportEnvelope(event)) {
+        return false;
       }
 
-      yield value;
-    }
-  } finally {
-    await source.return?.(undefined);
-  }
+      const authoritative = await hydrateAuthorizedEvent(
+        payload,
+        ctx,
+      );
+
+      if (!authoritative) return false;
+
+      validatedPayloads.set(event, authoritative);
+
+      return true;
+    },
+  );
+
+  const completed = (): IteratorResult<
+    Record<string, unknown>
+  > => ({
+    done: true,
+    value: undefined,
+  });
+
+  return {
+    async next() {
+      const result = await authorized.next();
+
+      if (result.done) {
+        return completed();
+      }
+
+      if (!isTransportEnvelope(result.value)) {
+        await authorized.return?.();
+        return completed();
+      }
+
+      const payload = validatedPayloads.get(result.value);
+      validatedPayloads.delete(result.value);
+
+      if (!payload) {
+        await authorized.return?.();
+        return completed();
+      }
+
+      return {
+        done: false,
+        value: payload,
+      };
+    },
+
+    async return() {
+      await authorized.return?.();
+      return completed();
+    },
+
+    async throw(error?: unknown) {
+      if (authorized.throw) {
+        await authorized.throw(error);
+      } else {
+        await authorized.return?.();
+      }
+
+      throw error;
+    },
+
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+  };
 }

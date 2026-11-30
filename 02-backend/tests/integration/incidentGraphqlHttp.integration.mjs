@@ -136,6 +136,7 @@ async function startHttp() {
         variableValues: req.body.variables,
         contextValue: {
           ...context(payload?.userId ?? null),
+          sessionId: payload?.sessionId ?? null,
           req,
           res,
         },
@@ -399,6 +400,113 @@ test(
         assert.ok(stored.deletedAt);
       });
 
+      await t.test('MFA obligatoire sur le tenant A', async (mfaTest) => {
+        expectSuccess(await request(address, adminA.token, LIST));
+
+        await prisma.tenant.update({
+          where: { id: tenantA },
+          data: { mfaRequired: true },
+        });
+
+        try {
+          expectError(
+            await request(address, adminA.token, LIST),
+            'MFA_REQUIRED'
+          );
+          // MFA_SESSION_PROOF_NEGATIVE :
+          // TOTP actif mais session sans validation MFA.
+          await mfaTest.test(
+            'TOTP actif sans preuve de session interdit',
+            async () => {
+              const payload = jwt.decode(adminA.token);
+              assert.ok(payload?.sessionId);
+
+              const session =
+                await prisma.authSession.findUniqueOrThrow({
+                  where: { id: payload.sessionId },
+                });
+
+              assert.equal(
+                session.mfaVerifiedAt,
+                null,
+                'La session de test doit etre sans preuve MFA'
+              );
+
+              await prisma.totpCredential.create({
+                data: {
+                  userId: adminA.user.id,
+                  enabledAt: new Date(Date.now() - 60000),
+                },
+              });
+
+              try {
+                expectError(
+                  await request(address, adminA.token, LIST),
+                  'MFA_REQUIRED'
+                );
+
+                // MFA_SESSION_PROOF_POSITIVE
+                // Meme JWT, mais preuve du second facteur
+                // maintenant validee cote serveur.
+                const credential =
+                  await prisma.totpCredential.findUniqueOrThrow({
+                    where: { userId: adminA.user.id },
+                    select: { enabledAt: true },
+                  });
+
+                assert.ok(credential.enabledAt);
+
+                const verifiedAt = new Date();
+
+                assert.ok(
+                  verifiedAt.getTime() >=
+                    credential.enabledAt.getTime(),
+                  'Preuve MFA anterieure a activation TOTP'
+                );
+
+                await prisma.authSession.update({
+                  where: { id: session.id },
+                  data: { mfaVerifiedAt: verifiedAt },
+                });
+
+                try {
+                  expectSuccess(
+                    await request(address, adminA.token, LIST)
+                  );
+
+                  console.log(
+                    'PASS : GraphQL autorise apres preuve MFA'
+                  );
+                } finally {
+                  await prisma.authSession.update({
+                    where: { id: session.id },
+                    data: { mfaVerifiedAt: null },
+                  });
+                }
+
+                // Le retrait de la preuve doit reinterdire
+                // la lecture avec exactement le meme JWT.
+                expectError(
+                  await request(address, adminA.token, LIST),
+                  'MFA_REQUIRED'
+                );
+              } finally {
+                await prisma.totpCredential.deleteMany({
+                  where: { userId: adminA.user.id },
+                });
+              }
+            }
+          );
+
+
+        } finally {
+          await prisma.tenant.update({
+            where: { id: tenantA },
+            data: { mfaRequired: false },
+          });
+        }
+      });
+
       await t.test('Mot de passe temporaire bloque les droits', async () => {
         await prisma.user.update({
           where: { id: readerA.user.id },
@@ -419,7 +527,7 @@ test(
 
         expectError(
           await request(address, writerB.token, LIST),
-          'FORBIDDEN'
+          'UNAUTHENTICATED'
         );
       });
     } finally {

@@ -250,6 +250,11 @@ wsClient = createClient({
   },
   shouldRetry: () => Boolean(tokenStore.get()),
   retryAttempts: 5,
+  on: {
+    connected: () => {
+      void resyncActiveEventQueries();
+    },
+  },
 });
 
 const wsLink = new GraphQLWsLink(wsClient);
@@ -317,3 +322,101 @@ export const apolloClient = new ApolloClient({
     watchQuery: { fetchPolicy: "cache-and-network" },
   },
 });
+
+
+// SEC-EVT-02 : convergence des donnees apres
+// une perte d'evenements Redis ou WebSocket.
+// PostgreSQL reste la source de verite.
+
+const EVENT_RESYNC_INTERVAL_MS = 15000;
+
+const EVENT_QUERY_FIELDS = new Set([
+  "incidents",
+  "incident",
+  "logEntries",
+  "timelineEvents",
+  "documents",
+  "incidentProposals",
+]);
+
+let resyncInFlight = false;
+
+export async function resyncActiveEventQueries(): Promise<void> {
+  if (
+    resyncInFlight ||
+    !tokenStore.get() ||
+    !navigator.onLine ||
+    document.visibilityState !== "visible"
+  ) {
+    return;
+  }
+
+  const epoch = sessionEpoch;
+
+  resyncInFlight = true;
+
+  try {
+    const activeQueries =
+      apolloClient.getObservableQueries("active");
+
+    for (const query of activeQueries.values()) {
+      if (
+        epoch !== sessionEpoch ||
+        !tokenStore.get() ||
+        !navigator.onLine ||
+        document.visibilityState !== "visible"
+      ) {
+        break;
+      }
+
+      const definition =
+        getMainDefinition(query.options.query);
+
+      if (
+        definition.kind !== "OperationDefinition" ||
+        definition.operation !== "query"
+      ) {
+        continue;
+      }
+
+      const relevant =
+        definition.selectionSet.selections.some(
+          selection =>
+            selection.kind === "Field" &&
+            EVENT_QUERY_FIELDS.has(selection.name.value),
+        );
+
+      if (!relevant) continue;
+
+      if (query.getCurrentResult().loading) continue;
+
+      try {
+        await query.refetch();
+      } catch {
+        // Aucun token, contenu metier ou detail
+        // d'erreur ne doit etre journalise ici.
+        // Le prochain cycle retentera la lecture.
+      }
+    }
+  } finally {
+    resyncInFlight = false;
+  }
+}
+
+function triggerEventResync(): void {
+  void resyncActiveEventQueries();
+}
+
+window.addEventListener("online", triggerEventResync);
+
+window.addEventListener("focus", triggerEventResync);
+
+document.addEventListener(
+  "visibilitychange",
+  triggerEventResync,
+);
+
+window.setInterval(
+  triggerEventResync,
+  EVENT_RESYNC_INTERVAL_MS,
+);

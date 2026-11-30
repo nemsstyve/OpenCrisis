@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { prisma } = require('/app/dist/prisma.js');
-const { generateWazuhConnectorSecret, hashWazuhConnectorSecret } = require('/app/dist/services/wazuhConnectorCredentials.js');
-const { correlateAuthenticatedWazuhAlert } = require('/app/dist/services/wazuhAuthenticatedCorrelation.js');
+const { prisma } = require((process.env.OPENCRISIS_TEST_BUILD_DIR ?? new URL('../dist/', import.meta.url).pathname).replace(/\/$/, '') + '/prisma.js');
+const { generateWazuhConnectorSecret, hashWazuhConnectorSecret } = require((process.env.OPENCRISIS_TEST_BUILD_DIR ?? new URL('../dist/', import.meta.url).pathname).replace(/\/$/, '') + '/services/wazuhConnectorCredentials.js');
+const { correlateAuthenticatedWazuhAlert } = require((process.env.OPENCRISIS_TEST_BUILD_DIR ?? new URL('../dist/', import.meta.url).pathname).replace(/\/$/, '') + '/services/wazuhAuthenticatedCorrelation.js');
 
 const secret = generateWazuhConnectorSecret();
 const secretHash = hashWazuhConnectorSecret(secret);
